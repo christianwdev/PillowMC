@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/network/Connection.java b/src/main/java/net/minecraft/network/Connection.java
-index d27c588db..69a2249ce 100644
+index d27c588db..9d192d445 100644
 --- a/src/main/java/net/minecraft/network/Connection.java
 +++ b/src/main/java/net/minecraft/network/Connection.java
 @@ -27,7 +27,10 @@ import java.net.SocketAddress;
@@ -601,9 +601,16 @@ index d27c588db..69a2249ce 100644
          }
  
      }
-@@ -367,18 +895,43 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -366,19 +894,50 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+ 
      }
  
++    /** Plugins can write to the channel directly, which the counters used by {@link #flush()} do not see. */
++    private boolean mayHavePluginWrites() {
++        io.netty.channel.ChannelOutboundBuffer pending = this.channel.unsafe().outboundBuffer();
++        return pending != null && pending.totalPendingWriteBytes() > 0L || !this.pillowHasStockPipeline();
++    }
++
      private void flush() {
 +        if (this.channel != null && this.hasTickBatch) {
 +            boolean inLoop = this.channel.eventLoop().inEventLoop();
@@ -616,7 +623,7 @@ index d27c588db..69a2249ce 100644
 +                return;
 +            }
 +        }
-+        if (this.outboundWriteGen.get() == this.eventLoopFlushedGen && this.outboundQueue.isEmpty()) {
++        if (this.outboundWriteGen.get() == this.eventLoopFlushedGen && this.outboundQueue.isEmpty() && !this.mayHavePluginWrites()) {
 +            return;
 +        }
          if (this.channel.eventLoop().inEventLoop()) {
@@ -650,7 +657,7 @@ index d27c588db..69a2249ce 100644
              synchronized (this.pendingActions) {
                  Consumer<Connection> consumer;
  
-@@ -398,12 +951,18 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -398,12 +957,18 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
              tickablepacketlistener.tick();
          }
  
@@ -673,7 +680,7 @@ index d27c588db..69a2249ce 100644
          }
  
          if (this.tickCount++ % 20 == 0) {
-@@ -444,8 +1003,33 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -444,12 +1009,42 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
          }
  
          if (this.isConnected()) {
@@ -708,7 +715,16 @@ index d27c588db..69a2249ce 100644
          }
  
      }
-@@ -562,6 +1146,63 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+ 
++    // PillowMC: false when a plugin added its own channel handler, which may edit packets for this player only.
++    public boolean pillowHasStockPipeline() {
++        return this.channel != null && PacketEncoder.isStockPipeline(this.channel.pipeline());
++    }
++
+     public boolean isMemoryConnection() {
+         return this.channel instanceof LocalChannel || this.channel instanceof LocalServerChannel;
+     }
+@@ -562,6 +1157,63 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
      }
  
      public void setEncryptionKey(Cipher decryptCipher, Cipher encryptCipher) {
@@ -772,7 +788,7 @@ index d27c588db..69a2249ce 100644
          this.channel.pipeline().addBefore("splitter", "decrypt", new CipherDecoder(decryptCipher));
          this.channel.pipeline().addBefore("prepender", "encrypt", new CipherEncoder(encryptCipher));
      }
-@@ -590,6 +1231,13 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -590,6 +1242,13 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
      }
  
      public void setupCompression(int threshold, boolean validateDecompressed) {
@@ -786,7 +802,7 @@ index d27c588db..69a2249ce 100644
          if (threshold >= 0) {
              ChannelHandler channelhandler = this.channel.pipeline().get("decompress");
  
-@@ -638,6 +1286,10 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -638,6 +1297,10 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
                      packetlistener1.onDisconnect(disconnectiondetails);
                  }
                  this.pendingActions.clear(); // Free up packet queue.

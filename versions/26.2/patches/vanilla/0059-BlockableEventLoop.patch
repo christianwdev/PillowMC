@@ -1,0 +1,70 @@
+diff --git a/src/main/java/net/minecraft/util/thread/BlockableEventLoop.java b/src/main/java/net/minecraft/util/thread/BlockableEventLoop.java
+index c74106d..3b41770 100644
+--- a/src/main/java/net/minecraft/util/thread/BlockableEventLoop.java
++++ b/src/main/java/net/minecraft/util/thread/BlockableEventLoop.java
+@@ -27,6 +27,8 @@ public abstract class BlockableEventLoop<R extends Runnable> implements Executor
+ 
+     public static final long BLOCK_TIME_NANOS = 100000L;
+     private static volatile @Nullable Supplier<CrashReport> delayedCrash;
++    private static volatile boolean stopping; // PillowMC
++    private static volatile boolean crashRelayed; // PillowMC
+     private final boolean propagatesCrashes;
+     private final String name;
+     private static final Logger LOGGER = LogUtils.getLogger();
+@@ -77,7 +79,7 @@ public abstract class BlockableEventLoop<R extends Runnable> implements Executor
+             return this.submitAsync(runnable);
+         } else {
+             runnable.run();
+-            return CompletableFuture.completedFuture((Object) null);
++            return CompletableFuture.completedFuture((Void) null); // CraftBukkit - decompile error
+         }
+     }
+ 
+@@ -135,7 +137,7 @@ public abstract class BlockableEventLoop<R extends Runnable> implements Executor
+         } else if (!this.shouldRunAllTasks() && !this.shouldRun(r0)) {
+             return false;
+         } else {
+-            this.doRunTask((Runnable) this.pendingRunnables.remove());
++            this.doRunTask((R) this.pendingRunnables.remove()); // CraftBukkit - decompile error
+             return true;
+         }
+     }
+@@ -190,19 +192,38 @@ public abstract class BlockableEventLoop<R extends Runnable> implements Executor
+             Supplier<CrashReport> supplier = BlockableEventLoop.delayedCrash;
+ 
+             if (supplier != null) {
++                // PillowMC start - the crash is already reported; do not let it abort the final world save
++                if (BlockableEventLoop.stopping) {
++                    BlockableEventLoop.delayedCrash = null;
++                    BlockableEventLoop.LOGGER.error("Ignoring a crash relayed while the server is stopping", supplier.get().getException());
++                    return;
++                }
++                // PillowMC end
+                 throw new ReportedException((CrashReport) supplier.get());
+             }
+         }
+ 
+     }
+ 
++    // PillowMC start
++    public static void beginShutdown() {
++        BlockableEventLoop.stopping = true;
++    }
++
++    public static boolean wasCrashRelayed() {
++        return BlockableEventLoop.crashRelayed;
++    }
++    // PillowMC end
++
+     public void delayCrash(CrashReport crashReport) {
++        BlockableEventLoop.crashRelayed = true; // PillowMC
+         BlockableEventLoop.delayedCrash = () -> {
+             return crashReport;
+         };
+     }
+ 
+     public static synchronized void relayDelayCrash(CrashReport crashReport) {
++        BlockableEventLoop.crashRelayed = true; // PillowMC
+         Supplier<CrashReport> supplier = BlockableEventLoop.delayedCrash;
+ 
+         if (supplier == null) {

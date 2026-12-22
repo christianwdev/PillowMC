@@ -1,0 +1,143 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/WorldgenRandom.java b/src/main/java/net/minecraft/world/level/levelgen/WorldgenRandom.java
+index c7261ed..3fc4c5c 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/WorldgenRandom.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/WorldgenRandom.java
+@@ -6,17 +6,38 @@ import net.minecraft.util.RandomSource;
+ public class WorldgenRandom extends LegacyRandomSource {
+ 
+     private final RandomSource randomSource;
++    private final @org.jspecify.annotations.Nullable XoroshiroRandomSource xoroSource;
++    private final @org.jspecify.annotations.Nullable LegacyRandomSource legacySource;
+     private int count;
+ 
+     public WorldgenRandom(RandomSource randomSource) {
+         super(0L);
+         this.randomSource = randomSource;
++        if (randomSource != null && randomSource.getClass() == XoroshiroRandomSource.class) {
++            this.xoroSource = (XoroshiroRandomSource) randomSource;
++            this.legacySource = null;
++        } else if (randomSource instanceof LegacyRandomSource leg) {
++            this.xoroSource = null;
++            this.legacySource = leg;
++        } else {
++            this.xoroSource = null;
++            this.legacySource = null;
++        }
+     }
+ 
+     public int getCount() {
+         return this.count;
+     }
+ 
++    // PillowMC Wave 15A: exact zero-reflection unwrap for native Xoroshiro fast paths
++    public @org.jspecify.annotations.Nullable XoroshiroRandomSource pillowXoroshiroOrNull() {
++        return this.xoroSource;
++    }
++
++    public void pillowAddCount(int delta) {
++        this.count += delta;
++    }
++
+     @Override
+     public RandomSource fork() {
+         return this.randomSource.fork();
+@@ -30,13 +51,94 @@ public class WorldgenRandom extends LegacyRandomSource {
+     @Override
+     public int next(int bits) {
+         ++this.count;
+-        RandomSource randomsource = this.randomSource;
++        XoroshiroRandomSource x = this.xoroSource;
++        if (x != null) {
++            return (int) (x.nextLong() >>> (64 - bits));
++        }
++        LegacyRandomSource leg = this.legacySource;
++        if (leg != null) {
++            return leg.next(bits);
++        }
++        return (int) (this.randomSource.nextLong() >>> (64 - bits));
++    }
+ 
+-        if (randomsource instanceof LegacyRandomSource legacyrandomsource) {
+-            return legacyrandomsource.next(bits);
+-        } else {
+-            return (int) (this.randomSource.nextLong() >>> 64 - bits);
++    // PillowMC Wave 16A: monomorphic XoroshiroRandomSource overrides eliminate INVOKEINTERFACE RandomSource.nextLong()
++    // while preserving 100% bit-exact BitRandomSource outputs and exact this.count increments.
++    @Override
++    public int nextInt() {
++        XoroshiroRandomSource x = this.xoroSource;
++        if (x != null) {
++            ++this.count;
++            return (int) (x.nextLong() >>> 32);
++        }
++        return super.nextInt();
++    }
++
++    @Override
++    public int nextInt(int bound) {
++        XoroshiroRandomSource x = this.xoroSource;
++        if (x != null) {
++            if (bound <= 0) {
++                throw new IllegalArgumentException("Bound must be positive");
++            }
++            if ((bound & (bound - 1)) == 0) {
++                ++this.count;
++                return (int) (((long) bound * (long) (int) (x.nextLong() >>> 33)) >> 31);
++            }
++            int j;
++            int k;
++            do {
++                ++this.count;
++                j = (int) (x.nextLong() >>> 33);
++                k = j % bound;
++            } while (j - k + (bound - 1) < 0);
++            return k;
++        }
++        return super.nextInt(bound);
++    }
++
++    @Override
++    public long nextLong() {
++        XoroshiroRandomSource x = this.xoroSource;
++        if (x != null) {
++            this.count += 2;
++            int hi = (int) (x.nextLong() >>> 32);
++            int lo = (int) (x.nextLong() >>> 32);
++            return ((long) hi << 32) + (long) lo;
++        }
++        return super.nextLong();
++    }
++
++    @Override
++    public boolean nextBoolean() {
++        XoroshiroRandomSource x = this.xoroSource;
++        if (x != null) {
++            ++this.count;
++            return (int) (x.nextLong() >>> 63) != 0;
++        }
++        return super.nextBoolean();
++    }
++
++    @Override
++    public float nextFloat() {
++        XoroshiroRandomSource x = this.xoroSource;
++        if (x != null) {
++            ++this.count;
++            return (float) (int) (x.nextLong() >>> 40) * BitRandomSource.FLOAT_MULTIPLIER;
++        }
++        return super.nextFloat();
++    }
++
++    @Override
++    public double nextDouble() {
++        XoroshiroRandomSource x = this.xoroSource;
++        if (x != null) {
++            this.count += 2;
++            int hi = (int) (x.nextLong() >>> 38);
++            int lo = (int) (x.nextLong() >>> 37);
++            return (double) (((long) hi << 27) + (long) lo) * BitRandomSource.DOUBLE_MULTIPLIER;
+         }
++        return super.nextDouble();
+     }
+ 
+     @Override

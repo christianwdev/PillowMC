@@ -1,13 +1,25 @@
 diff --git a/src/main/java/net/minecraft/server/level/WorldGenRegion.java b/src/main/java/net/minecraft/server/level/WorldGenRegion.java
-index 94545deaa..ce1f06851 100644
+index 94545deaa..44800e6e9 100644
 --- a/src/main/java/net/minecraft/server/level/WorldGenRegion.java
 +++ b/src/main/java/net/minecraft/server/level/WorldGenRegion.java
-@@ -87,20 +87,21 @@ public class WorldGenRegion implements WorldGenLevel {
+@@ -77,6 +77,11 @@ public class WorldGenRegion implements WorldGenLevel {
+     private final LevelData levelData;
+     private final RandomSource random;
+     private final DimensionType dimensionType;
++    // PillowMC Wave 11D: cache constant DimensionType height bounds to eliminate LevelReader.getMinY -> dimensionType() indirection
++    private final int cachedMinY;
++    private final int cachedHeight;
++    private final int cachedMaxY;
++    private final int cachedMinSectionY;
+     private final WorldGenTickAccess<Block> blockTicks = new WorldGenTickAccess<Block>((blockpos) -> {
+         return this.getChunk(blockpos).getBlockTicks();
+     });
+@@ -87,20 +92,21 @@ public class WorldGenRegion implements WorldGenLevel {
      private final ChunkStep generatingStep;
      private @Nullable Supplier<String> currentlyGenerating;
      private final AtomicLong subTickCount = new AtomicLong();
 -    private final EnvironmentAttributeSystem environmentAttributes;
-+    private volatile @Nullable EnvironmentAttributeSystem environmentAttributes;
++    private volatile @Nullable EnvironmentAttributeReader environmentAttributes;
      private final BiomeResolver uncachedBiomeResolver;
      private final int centerChunkX;
      private final int centerChunkZ;
@@ -31,7 +43,18 @@ index 94545deaa..ce1f06851 100644
          this.center = center;
          this.level = level;
          this.seed = level.getSeed();
-@@ -116,7 +117,35 @@ public class WorldGenRegion implements WorldGenLevel {
+@@ -109,6 +115,10 @@ public class WorldGenRegion implements WorldGenLevel {
+ 
+         this.random = randomstate.getOrCreateRandomFactory(WorldGenRegion.WORLDGEN_REGION_RANDOM).at(this.center.getPos().getWorldPosition());
+         this.dimensionType = level.dimensionType();
++        this.cachedMinY = this.dimensionType.minY();
++        this.cachedHeight = this.dimensionType.height();
++        this.cachedMaxY = this.cachedMinY + this.cachedHeight - 1;
++        this.cachedMinSectionY = this.cachedMinY >> 4;
+         this.uncachedBiomeResolver = level.uncachedBiomeResolver();
+         this.biomeManager = new BiomeManager(this, BiomeManager.obfuscateSeed(this.seed));
+         ChunkPos chunkpos = center.getPos();
+@@ -116,7 +126,35 @@ public class WorldGenRegion implements WorldGenLevel {
          this.centerChunkX = chunkpos.x();
          this.centerChunkZ = chunkpos.z();
          this.writeRadius = generatingStep.blockStateWriteRadius();
@@ -68,7 +91,7 @@ index 94545deaa..ce1f06851 100644
      }
  
      public boolean isOldChunkAround(ChunkPos pos, int range) {
-@@ -134,13 +163,42 @@ public class WorldGenRegion implements WorldGenLevel {
+@@ -134,13 +172,42 @@ public class WorldGenRegion implements WorldGenLevel {
  
      @Override
      public ChunkAccess getChunk(int chunkX, int chunkZ) {
@@ -113,7 +136,7 @@ index 94545deaa..ce1f06851 100644
          ChunkAccess chunkaccess;
  
          if (chunkstatus1 != null) {
-@@ -179,6 +237,25 @@ public class WorldGenRegion implements WorldGenLevel {
+@@ -179,6 +246,25 @@ public class WorldGenRegion implements WorldGenLevel {
          throw new ReportedException(crashreport);
      }
  
@@ -139,7 +162,7 @@ index 94545deaa..ce1f06851 100644
      @Override
      public boolean hasChunk(int chunkX, int chunkZ) {
          int k = this.center.getPos().getChessboardDistance(chunkX, chunkZ);
-@@ -188,8 +265,20 @@ public class WorldGenRegion implements WorldGenLevel {
+@@ -188,8 +274,20 @@ public class WorldGenRegion implements WorldGenLevel {
  
      @Override
      public BlockState getBlockState(BlockPos pos) {
@@ -162,7 +185,7 @@ index 94545deaa..ce1f06851 100644
  
          this.warnIfReadOutsideWriteZone(i, j);
          return this.getChunk(i, j).getBlockState(pos);
-@@ -197,8 +286,20 @@ public class WorldGenRegion implements WorldGenLevel {
+@@ -197,8 +295,20 @@ public class WorldGenRegion implements WorldGenLevel {
  
      @Override
      public FluidState getFluidState(BlockPos pos) {
@@ -185,7 +208,7 @@ index 94545deaa..ce1f06851 100644
  
          this.warnIfReadOutsideWriteZone(i, j);
          return this.getChunk(i, j).getFluidState(pos);
-@@ -224,6 +325,19 @@ public class WorldGenRegion implements WorldGenLevel {
+@@ -224,6 +334,19 @@ public class WorldGenRegion implements WorldGenLevel {
          return this.uncachedBiomeResolver.getNoiseBiome(quartX, quartY, quartZ);
      }
  
@@ -205,10 +228,63 @@ index 94545deaa..ce1f06851 100644
      @Override
      public LevelLightEngine getLightEngine() {
          return this.level.getLightEngine();
-@@ -311,6 +425,27 @@ public class WorldGenRegion implements WorldGenLevel {
+@@ -311,6 +434,80 @@ public class WorldGenRegion implements WorldGenLevel {
          return Math.abs(this.centerChunkX - chunkX) <= this.writeRadius && Math.abs(this.centerChunkZ - chunkZ) <= this.writeRadius;
      }
  
++    @Override
++    public int getMinY() {
++        return this.cachedMinY;
++    }
++
++    @Override
++    public int getHeight() {
++        return this.cachedHeight;
++    }
++
++    @Override
++    public int getMaxY() {
++        return this.cachedMaxY;
++    }
++
++    @Override
++    public int getMinSectionY() {
++        return this.cachedMinSectionY;
++    }
++
++    @Override
++    public boolean isOutsideBuildHeight(int blockY) {
++        return blockY < this.cachedMinY || blockY > this.cachedMaxY;
++    }
++
++    @Override
++    public int getSectionIndex(int blockY) {
++        return (blockY >> 4) - this.cachedMinSectionY;
++    }
++
++    // PillowMC Wave 11B: combined hasChunk + getChunk fast path for OreFeature avoiding redundant dep checks
++    public @Nullable ChunkAccess pillowGetChunkIfPresent(int chunkX, int chunkZ) {
++        int dx = chunkX - this.centerChunkX;
++        int dz = chunkZ - this.centerChunkZ;
++        if ((dx | dz) == 0) {
++            return this.center;
++        }
++        ChunkAccess[] grid = this.writeZone3x3;
++        if (grid != null && dx >= -1 && dx <= 1 && dz >= -1 && dz <= 1) {
++            ChunkAccess c = grid[(dx + 1) * 3 + (dz + 1)];
++            if (c != null) {
++                return c;
++            }
++        }
++        int adx = dx < 0 ? -dx : dx;
++        int adz = dz < 0 ? -dz : dz;
++        int k = adx > adz ? adx : adz;
++        if (k >= this.depSize) {
++            return null;
++        }
++        return this.cache.get(chunkX, chunkZ);
++    }
++
 +    // PillowMC: expose exact writable block bounds so OreFeature can clamp spheres once instead of calling ensureCanWrite per block.
 +    public int pillowMinWriteBlockX() {
 +        return (this.centerChunkX - this.writeRadius) << 4;
@@ -233,7 +309,45 @@ index 94545deaa..ce1f06851 100644
      @Override
      public boolean ensureCanWrite(BlockPos pos) {
          if (!this.isWithinWriteZone(pos)) {
-@@ -477,8 +612,20 @@ public class WorldGenRegion implements WorldGenLevel {
+@@ -465,6 +662,37 @@ public class WorldGenRegion implements WorldGenLevel {
+         return this.fluidTicks;
+     }
+ 
++    // PillowMC: bypass LevelAccessor.createTick -> ScheduledTick allocation (754 MiB) when scheduling directly into ProtoChunkTicks
++    @Override
++    public void scheduleTick(BlockPos pos, Block block, int delay, net.minecraft.world.ticks.TickPriority priority) {
++        net.minecraft.world.ticks.TickContainerAccess<Block> access = this.getChunk(pos).getBlockTicks();
++        if (access instanceof net.minecraft.world.ticks.ProtoChunkTicks<Block> pct) {
++            pct.scheduleDirect(block, pos, priority);
++            return;
++        }
++        access.schedule(this.createTick(pos, block, delay, priority));
++    }
++
++    @Override
++    public void scheduleTick(BlockPos pos, Block block, int delay) {
++        this.scheduleTick(pos, block, delay, net.minecraft.world.ticks.TickPriority.NORMAL);
++    }
++
++    @Override
++    public void scheduleTick(BlockPos pos, Fluid fluid, int delay, net.minecraft.world.ticks.TickPriority priority) {
++        net.minecraft.world.ticks.TickContainerAccess<Fluid> access = this.getChunk(pos).getFluidTicks();
++        if (access instanceof net.minecraft.world.ticks.ProtoChunkTicks<Fluid> pct) {
++            pct.scheduleDirect(fluid, pos, priority);
++            return;
++        }
++        access.schedule(this.createTick(pos, fluid, delay, priority));
++    }
++
++    @Override
++    public void scheduleTick(BlockPos pos, Fluid fluid, int delay) {
++        this.scheduleTick(pos, fluid, delay, net.minecraft.world.ticks.TickPriority.NORMAL);
++    }
++
+     @Override
+     public int getSeaLevel() {
+         return this.level.getSeaLevel();
+@@ -477,8 +705,20 @@ public class WorldGenRegion implements WorldGenLevel {
  
      @Override
      public int getHeight(Heightmap.Types type, int x, int z) {
@@ -256,22 +370,42 @@ index 94545deaa..ce1f06851 100644
  
          this.warnIfReadOutsideWriteZone(k, l);
          return this.getChunk(k, l).getHeight(type, x & 15, z & 15) + 1;
-@@ -543,6 +690,19 @@ public class WorldGenRegion implements WorldGenLevel {
+@@ -526,16 +766,6 @@ public class WorldGenRegion implements WorldGenLevel {
+         return Collections.emptyList();
+     }
+ 
+-    @Override
+-    public int getMinY() {
+-        return this.level.getMinY();
+-    }
+-
+-    @Override
+-    public int getHeight() {
+-        return this.level.getHeight();
+-    }
+-
+     @Override
+     public long nextSubTickCount() {
+         return this.subTickCount.getAndIncrement();
+@@ -543,6 +773,22 @@ public class WorldGenRegion implements WorldGenLevel {
  
      @Override
      public EnvironmentAttributeReader environmentAttributes() {
 -        return this.environmentAttributes;
-+        // Most generation steps never query environmental attributes. Bake
-+        // the static layers only on demand, keeping this region's biome
-+        // resolver and a single reader even if multiple workers request it.
-+        EnvironmentAttributeSystem reader = this.environmentAttributes;
++        // PillowMC: share per-ServerLevel pre-baked immutable static attribute template across WorldGenRegions.
++        EnvironmentAttributeReader reader = this.environmentAttributes;
 +        if (reader == null) {
-+            synchronized (this) {
-+                reader = this.environmentAttributes;
-+                if (reader == null) {
-+                    reader = EnvironmentAttributeSystem.builder().addStaticLayers(this).build();
-+                    this.environmentAttributes = reader;
++            if (net.minecraft.SharedConstants.IS_RUNNING_IN_IDE) {
++                synchronized (this) {
++                    reader = this.environmentAttributes;
++                    if (reader == null) {
++                        reader = EnvironmentAttributeSystem.builder().addStaticLayers(this).build();
++                        this.environmentAttributes = reader;
++                    }
 +                }
++            } else {
++                reader = this.level.getOrCreateStaticWorldGenAttributeTemplate().bind(this);
++                this.environmentAttributes = reader;
 +            }
 +        }
 +        return reader;

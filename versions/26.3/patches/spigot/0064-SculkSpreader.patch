@@ -1,0 +1,130 @@
+diff --git a/src/main/java/net/minecraft/world/level/block/SculkSpreader.java b/src/main/java/net/minecraft/world/level/block/SculkSpreader.java
+index 77af8be50..050b3983f 100644
+--- a/src/main/java/net/minecraft/world/level/block/SculkSpreader.java
++++ b/src/main/java/net/minecraft/world/level/block/SculkSpreader.java
+@@ -165,6 +165,25 @@ public class SculkSpreader {
+ 
+     public void updateCursors(LevelAccessor level, BlockPos originPos, RandomSource random, boolean spreadVeins) {
+         if (!this.cursors.isEmpty()) {
++            // PillowMC: during worldgen on WorldGenRegion, cursor merging is disabled and levelEvent() is a no-op;
++            // compact active cursors in-place without allocating ArrayList, HashMap, Object2IntOpenHashMap, or lambdas.
++            if (this.isWorldGeneration && level instanceof net.minecraft.server.level.WorldGenRegion) {
++                List<SculkSpreader.ChargeCursor> cur = this.cursors;
++                int write = 0;
++                for (int i = 0, n = cur.size(); i < n; ++i) {
++                    SculkSpreader.ChargeCursor cursor = cur.get(i);
++                    if (!cursor.isPosUnreasonable(originPos)) {
++                        cursor.update(level, originPos, random, this, spreadVeins);
++                        if (cursor.charge > 0) {
++                            cur.set(write++, cursor);
++                        }
++                    }
++                }
++                for (int i = cur.size() - 1; i >= write; --i) {
++                    cur.remove(i);
++                }
++                return;
++            }
+             List<SculkSpreader.ChargeCursor> list = new ArrayList();
+             Map<BlockPos, SculkSpreader.ChargeCursor> map = new HashMap();
+             Object2IntMap<BlockPos> object2intmap = new Object2IntOpenHashMap();
+@@ -359,25 +378,85 @@ public class SculkSpreader {
+             return Util.shuffledCopy(SculkSpreader.ChargeCursor.NON_CORNER_NEIGHBOURS, random);
+         }
+ 
++        private static final Vec3i[] NON_CORNER_ARRAY = NON_CORNER_NEIGHBOURS.toArray(Vec3i[]::new);
++        private static final class CursorScratch {
++            final Vec3i[] shuffled = new Vec3i[NON_CORNER_ARRAY.length];
++            final BlockPos.MutableBlockPos bestPos = new BlockPos.MutableBlockPos();
++            final BlockPos.MutableBlockPos candPos = new BlockPos.MutableBlockPos();
++            final BlockPos.MutableBlockPos checkPos = new BlockPos.MutableBlockPos();
++        }
++        private static final net.minecraft.util.IdleScratch<CursorScratch> CURSOR_SCRATCH =
++                new net.minecraft.util.IdleScratch<>(CursorScratch::new);
++
+         private static @Nullable BlockPos getValidMovementPos(LevelAccessor level, BlockPos pos, RandomSource random, BlockPos originPos, SculkSpreader spreader) {
+-            BlockPos.MutableBlockPos blockpos_mutableblockpos = pos.mutable();
+-            BlockPos.MutableBlockPos blockpos_mutableblockpos1 = pos.mutable();
+-
+-            for (Vec3i vec3i : getRandomizedNonCornerNeighbourOffsets(random)) {
+-                blockpos_mutableblockpos1.setWithOffset(pos, vec3i);
+-                if (canMoveToPos(originPos, blockpos_mutableblockpos1, spreader)) {
+-                    BlockState blockstate = level.getBlockState(blockpos_mutableblockpos1);
+-
+-                    if (blockstate.getBlock() instanceof SculkBehaviour && isMovementUnobstructed(level, pos, blockpos_mutableblockpos1)) {
+-                        blockpos_mutableblockpos.set(blockpos_mutableblockpos1);
+-                        if (SculkVeinBlock.hasSubstrateAccess(level, blockstate, blockpos_mutableblockpos1)) {
+-                            break;
+-                        }
++            CursorScratch sc = CURSOR_SCRATCH.get();
++            Vec3i[] offsets = sc.shuffled;
++            System.arraycopy(NON_CORNER_ARRAY, 0, offsets, 0, NON_CORNER_ARRAY.length);
++            for (int j = offsets.length; j > 1; --j) {
++                int k = random.nextInt(j);
++                Vec3i tmp = offsets[j - 1];
++                offsets[j - 1] = offsets[k];
++                offsets[k] = tmp;
++            }
++            final int px = pos.getX();
++            final int py = pos.getY();
++            final int pz = pos.getZ();
++            final boolean isWorldGen = spreader.isWorldGeneration();
++            final int ox = originPos.getX();
++            final int oz = originPos.getZ();
++            final BlockPos.MutableBlockPos best = sc.bestPos.set(px, py, pz);
++            final BlockPos.MutableBlockPos cand = sc.candPos;
++            final BlockPos.MutableBlockPos check = sc.checkPos;
++            boolean found = false;
++
++            for (int i = 0; i < offsets.length; ++i) {
++                Vec3i vec3i = offsets[i];
++                int cx = px + vec3i.getX();
++                int cy = py + vec3i.getY();
++                int cz = pz + vec3i.getZ();
++                if (isWorldGen) {
++                    int dx = ox - cx;
++                    int dz = oz - cz;
++                    if (dx * dx + dz * dz > 144) {
++                        continue;
++                    }
++                }
++                cand.set(cx, cy, cz);
++                BlockState blockstate = level.getBlockState(cand);
++                if (blockstate.getBlock() instanceof SculkBehaviour && isMovementUnobstructedFast(level, px, py, pz, vec3i.getX(), vec3i.getY(), vec3i.getZ(), check)) {
++                    best.set(cx, cy, cz);
++                    found = true;
++                    if (SculkVeinBlock.hasSubstrateAccess(level, blockstate, cand)) {
++                        break;
+                     }
+                 }
+             }
+ 
+-            return blockpos_mutableblockpos.equals(pos) ? null : blockpos_mutableblockpos;
++            return found ? best : null;
++        }
++
++        private static boolean isMovementUnobstructedFast(LevelAccessor level, int fx, int fy, int fz, int dx, int dy, int dz, BlockPos.MutableBlockPos check) {
++            if (Math.abs(dx) + Math.abs(dy) + Math.abs(dz) == 1) {
++                return true;
++            }
++            if (dx == 0) {
++                Direction dirY = dy < 0 ? Direction.DOWN : Direction.UP;
++                Direction dirZ = dz < 0 ? Direction.NORTH : Direction.SOUTH;
++                return isUnobstructedFast(level, fx, fy, fz, dirY, check) || isUnobstructedFast(level, fx, fy, fz, dirZ, check);
++            }
++            if (dy == 0) {
++                Direction dirX = dx < 0 ? Direction.WEST : Direction.EAST;
++                Direction dirZ = dz < 0 ? Direction.NORTH : Direction.SOUTH;
++                return isUnobstructedFast(level, fx, fy, fz, dirX, check) || isUnobstructedFast(level, fx, fy, fz, dirZ, check);
++            }
++            Direction dirX = dx < 0 ? Direction.WEST : Direction.EAST;
++            Direction dirY = dy < 0 ? Direction.DOWN : Direction.UP;
++            return isUnobstructedFast(level, fx, fy, fz, dirX, check) || isUnobstructedFast(level, fx, fy, fz, dirY, check);
++        }
++
++        private static boolean isUnobstructedFast(LevelAccessor level, int fx, int fy, int fz, Direction direction, BlockPos.MutableBlockPos check) {
++            check.set(fx + direction.getStepX(), fy + direction.getStepY(), fz + direction.getStepZ());
++            return !level.getBlockState(check).isFaceSturdy(level, check, direction.getOpposite());
+         }
+ 
+         private static boolean canMoveToPos(BlockPos origin, BlockPos target, SculkSpreader spreader) {

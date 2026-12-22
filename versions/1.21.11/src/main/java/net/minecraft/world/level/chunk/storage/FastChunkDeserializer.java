@@ -477,11 +477,16 @@ public final class FastChunkDeserializer {
         Strategy<Holder<Biome>> biomeStrategy = factory.biomeStrategy();
 
         // Pre-pack and validate all sections inside the rollback boundary so any failure atomically restores disposable snapshots
-        PalettedContainer.FastPacked<BlockState>[] bsPacked = new PalettedContainer.FastPacked[secCount];
-        PalettedContainer.FastPacked<Holder<Biome>>[] biomePacked = new PalettedContainer.FastPacked[secCount];
+        SavePackScratch saveScratch = secCount <= 32 ? SAVE_PACK_SCRATCH.get() : null;
+        if (saveScratch != null && saveScratch.inUse) saveScratch = null;
+        if (saveScratch != null) saveScratch.inUse = true;
+        PalettedContainer.FastPacked<BlockState>[] bsPacked = saveScratch != null ? saveScratch.bsPacked : new PalettedContainer.FastPacked[secCount];
+        PalettedContainer.FastPacked<Holder<Biome>>[] biomePacked = saveScratch != null ? saveScratch.biomePacked : new PalettedContainer.FastPacked[secCount];
+        long[][] bsRawScratch = saveScratch != null ? saveScratch.bsRaw : null;
+        long[][] biomeRawScratch = saveScratch != null ? saveScratch.biomeRaw : null;
 
         try {
-            int nonEmptySections = prePackAndValidateSections(sections, bsStrategy, biomeStrategy, bsPacked, biomePacked, disposable);
+            int nonEmptySections = prePackAndValidateSections(sections, bsStrategy, biomeStrategy, bsPacked, biomePacked, bsRawScratch, biomeRawScratch, disposable);
             if (nonEmptySections < 0) {
                 return null;
             }
@@ -553,8 +558,27 @@ public final class FastChunkDeserializer {
         } catch (IOException | RuntimeException e) {
             restoreTaken(sections, bsPacked, bsStrategy, secCount, disposable);
             return null;
+        } finally {
+            if (saveScratch != null) {
+                Arrays.fill(saveScratch.bsPacked, 0, secCount, null);
+                Arrays.fill(saveScratch.biomePacked, 0, secCount, null);
+                saveScratch.inUse = false;
+            }
         }
     }
+
+    private static final class SavePackScratch {
+        @SuppressWarnings("unchecked")
+        final PalettedContainer.FastPacked<BlockState>[] bsPacked = new PalettedContainer.FastPacked[32];
+        @SuppressWarnings("unchecked")
+        final PalettedContainer.FastPacked<Holder<Biome>>[] biomePacked = new PalettedContainer.FastPacked[32];
+        final long[][] bsRaw = new long[32][512];
+        final long[][] biomeRaw = new long[32][256];
+        boolean inUse;
+    }
+
+    private static final net.minecraft.util.IdleScratch<SavePackScratch> SAVE_PACK_SCRATCH =
+            new net.minecraft.util.IdleScratch<>(SavePackScratch::new);
 
     private static int prePackAndValidateSections(
             List<SerializableChunkData.SectionData> sections,
@@ -562,6 +586,8 @@ public final class FastChunkDeserializer {
             Strategy<Holder<Biome>> biomeStrategy,
             PalettedContainer.FastPacked<BlockState>[] bsPacked,
             PalettedContainer.FastPacked<Holder<Biome>>[] biomePacked,
+            long @Nullable [][] bsRawScratch,
+            long @Nullable [][] biomeRawScratch,
             boolean disposable) {
         int secCount = sections.size();
         int nonEmptySections = 0;
@@ -574,7 +600,8 @@ public final class FastChunkDeserializer {
                     return -1;
                 }
                 PalettedContainer<BlockState> states = sec.getStates();
-                PalettedContainer.FastPacked<BlockState> packedBs = disposable ? states.takePackedSnapshot(bsStrategy) : states.packFast(bsStrategy);
+                long[] bsOut = bsRawScratch != null ? bsRawScratch[i] : null;
+                PalettedContainer.FastPacked<BlockState> packedBs = states.packFastInto(bsStrategy, disposable, bsOut);
                 bsPacked[i] = packedBs;
                 List<BlockState> bsEntries = packedBs.paletteEntries();
                 for (int j = 0, m = bsEntries.size(); j < m; ++j) {
@@ -583,7 +610,8 @@ public final class FastChunkDeserializer {
                         return -1;
                     }
                 }
-                PalettedContainer.FastPacked<Holder<Biome>> packedBiomes = biomePc.packFast(biomeStrategy);
+                long[] biomeOut = biomeRawScratch != null ? biomeRawScratch[i] : null;
+                PalettedContainer.FastPacked<Holder<Biome>> packedBiomes = biomePc.packFastInto(biomeStrategy, false, biomeOut);
                 biomePacked[i] = packedBiomes;
                 List<Holder<Biome>> biomeEntries = packedBiomes.paletteEntries();
                 for (int j = 0, m = biomeEntries.size(); j < m; ++j) {
@@ -704,7 +732,7 @@ public final class FastChunkDeserializer {
         long[] bsRaw = pbs.rawStorage();
         if (DATA_BEFORE_PALETTE && bsRaw != null) {
             out.write(KEY_DATA);
-            out.writeLongArrayPayload(bsRaw);
+            out.writeLongArrayPayload(bsRaw, pbs.rawLength());
         }
         List<BlockState> bsEntries = pbs.paletteEntries();
         int bsSize = bsEntries.size();
@@ -737,7 +765,7 @@ public final class FastChunkDeserializer {
         }
         if (!DATA_BEFORE_PALETTE && bsRaw != null) {
             out.write(KEY_DATA);
-            out.writeLongArrayPayload(bsRaw);
+            out.writeLongArrayPayload(bsRaw, pbs.rawLength());
         }
     }
 
@@ -745,7 +773,7 @@ public final class FastChunkDeserializer {
         long[] biRaw = pbi.rawStorage();
         if (DATA_BEFORE_PALETTE && biRaw != null) {
             out.write(KEY_DATA);
-            out.writeLongArrayPayload(biRaw);
+            out.writeLongArrayPayload(biRaw, pbi.rawLength());
         }
         List<Holder<Biome>> biEntries = pbi.paletteEntries();
         int biSize = biEntries.size();
@@ -762,7 +790,7 @@ public final class FastChunkDeserializer {
         }
         if (!DATA_BEFORE_PALETTE && biRaw != null) {
             out.write(KEY_DATA);
-            out.writeLongArrayPayload(biRaw);
+            out.writeLongArrayPayload(biRaw, pbi.rawLength());
         }
     }
 

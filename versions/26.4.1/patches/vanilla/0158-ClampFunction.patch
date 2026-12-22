@@ -1,0 +1,177 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/ClampFunction.java b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/ClampFunction.java
+index b345653..71d0f78 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/ClampFunction.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/ClampFunction.java
+@@ -14,7 +14,7 @@ import net.minecraft.world.level.levelgen.densityfunction.SamplerContext;
+ 
+ public record ClampFunction(DensityFunction input, float min, float max) implements DensityFunction {
+ 
+-    public static final MapCodec<ClampFunction> CODEC = RecordCodecBuilder.mapCodec((instance) -> {
++    public static final MapCodec<ClampFunction> CODEC = RecordCodecBuilder.<ClampFunction>mapCodec((instance) -> {
+         return instance.group(DensityFunction.CODEC.fieldOf("input").forGetter(ClampFunction::input), DensityFunctions.NOISE_VALUE_CODEC.fieldOf("min").forGetter(ClampFunction::min), DensityFunctions.NOISE_VALUE_CODEC.fieldOf("max").forGetter(ClampFunction::max)).apply(instance, ClampFunction::new);
+     }).validate(ClampFunction::validate);
+ 
+@@ -29,7 +29,26 @@ public record ClampFunction(DensityFunction input, float min, float max) impleme
+         Interval interval = this.input.range();
+         DensitySampler densitysampler = this.input.compileSampler(context);
+ 
+-        return (DensitySampler) (this.min <= interval.min() && this.max >= interval.max() ? densitysampler : (this.max >= interval.max() ? new BinaryFunction.ConstMaxSampler(densitysampler, this.min) : (this.min <= interval.min() ? new BinaryFunction.ConstMinSampler(densitysampler, this.max) : new ClampFunction.Sampler(densitysampler, this.min, this.max))));
++        if (this.min <= interval.min() && this.max >= interval.max()) {
++            return densitysampler;
++        }
++        if (this.max >= interval.max()) {
++            return new BinaryFunction.ConstMaxSampler(densitysampler, this.min);
++        }
++        if (this.min <= interval.min()) {
++            return new BinaryFunction.ConstMinSampler(densitysampler, this.max);
++        }
++        // PillowMC Wave 15B: fuse Clamp(ConstAdd / ConstMul / ConstAffine) into a single pass over rawValues()
++        if (densitysampler instanceof BinaryFunction.ConstAddSampler cas) {
++            return new ClampFunction.ClampConstAddSampler(cas.left(), cas.right(), this.min, this.max);
++        }
++        if (densitysampler instanceof BinaryFunction.ConstMulSampler cms) {
++            return new ClampFunction.ClampConstMulSampler(cms.left(), cms.right(), this.min, this.max);
++        }
++        if (densitysampler instanceof BinaryFunction.ConstAffineSampler caf) {
++            return new ClampFunction.ClampConstAffineSampler(caf.left(), caf.mul(), caf.add(), this.min, this.max);
++        }
++        return new ClampFunction.Sampler(densitysampler, this.min, this.max);
+     }
+ 
+     @Override
+@@ -59,16 +78,132 @@ public record ClampFunction(DensityFunction input, float min, float max) impleme
+         @Override
+         public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
+             this.input.sampleVolume(context, outputBuffer, volume);
++            final float[] out = outputBuffer.rawValues();
++            final int len = outputBuffer.size();
++            final float lo = this.min;
++            final float hi = this.max;
++
++            if (lo <= hi) {
++                for (int i = 0; i < len; ++i) {
++                    out[i] = Math.min(hi, Math.max(out[i], lo));
++                }
++            } else {
++                for (int i = 0; i < len; ++i) {
++                    out[i] = Math.clamp(out[i], lo, hi);
++                }
++            }
++        }
++
++        @Override
++        public float sampleValue(SamplerContext context, int blockX, int blockY, int blockZ) {
++            return Math.clamp(this.input.sampleValue(context, blockX, blockY, blockZ), this.min, this.max);
++        }
++
++        @Override
++        public boolean isYInvariant(SamplerContext context) {
++            return this.input.isYInvariant(context);
++        }
++    }
++
++    public static record ClampConstAddSampler(DensitySampler input, float add, float min, float max) implements DensitySampler {
++
++        @Override
++        public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
++            this.input.sampleVolume(context, outputBuffer, volume);
++            final float[] out = outputBuffer.rawValues();
++            final int len = outputBuffer.size();
++            final float a = this.add;
++            final float lo = this.min;
++            final float hi = this.max;
++
++            if (lo <= hi) {
++                for (int i = 0; i < len; ++i) {
++                    out[i] = Math.min(hi, Math.max(out[i] + a, lo));
++                }
++            } else {
++                for (int i = 0; i < len; ++i) {
++                    out[i] = Math.clamp(out[i] + a, lo, hi);
++                }
++            }
++        }
++
++        @Override
++        public float sampleValue(SamplerContext context, int blockX, int blockY, int blockZ) {
++            return Math.clamp(this.input.sampleValue(context, blockX, blockY, blockZ) + this.add, this.min, this.max);
++        }
+ 
+-            for (int i = 0; i < outputBuffer.size(); ++i) {
+-                outputBuffer.set(i, Math.clamp(outputBuffer.get(i), this.min, this.max));
++        @Override
++        public boolean isYInvariant(SamplerContext context) {
++            return this.input.isYInvariant(context);
++        }
++    }
++
++    public static record ClampConstMulSampler(DensitySampler input, float mul, float min, float max) implements DensitySampler {
++
++        @Override
++        public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
++            this.input.sampleVolume(context, outputBuffer, volume);
++            final float[] out = outputBuffer.rawValues();
++            final int len = outputBuffer.size();
++            final float m = this.mul;
++            final float lo = this.min;
++            final float hi = this.max;
++
++            if (lo <= hi) {
++                for (int i = 0; i < len; ++i) {
++                    out[i] = Math.min(hi, Math.max(out[i] * m, lo));
++                }
++            } else {
++                for (int i = 0; i < len; ++i) {
++                    out[i] = Math.clamp(out[i] * m, lo, hi);
++                }
+             }
++        }
+ 
++        @Override
++        public float sampleValue(SamplerContext context, int blockX, int blockY, int blockZ) {
++            return Math.clamp(this.input.sampleValue(context, blockX, blockY, blockZ) * this.mul, this.min, this.max);
++        }
++
++        @Override
++        public boolean isYInvariant(SamplerContext context) {
++            return this.input.isYInvariant(context);
++        }
++    }
++
++    public static record ClampConstAffineSampler(DensitySampler input, float mul, float add, float min, float max) implements DensitySampler {
++
++        @Override
++        public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
++            this.input.sampleVolume(context, outputBuffer, volume);
++            final float[] out = outputBuffer.rawValues();
++            final int len = outputBuffer.size();
++            final float m = this.mul;
++            final float a = this.add;
++            final float lo = this.min;
++            final float hi = this.max;
++
++            if (lo <= hi) {
++                for (int i = 0; i < len; ++i) {
++                    float p = out[i] * m;
++                    out[i] = Math.min(hi, Math.max(p + a, lo));
++                }
++            } else {
++                for (int i = 0; i < len; ++i) {
++                    float p = out[i] * m;
++                    out[i] = Math.clamp(p + a, lo, hi);
++                }
++            }
+         }
+ 
+         @Override
+         public float sampleValue(SamplerContext context, int blockX, int blockY, int blockZ) {
+-            return Math.clamp(this.input.sampleValue(context, blockX, blockY, blockZ), this.min, this.max);
++            return Math.clamp((this.input.sampleValue(context, blockX, blockY, blockZ) * this.mul) + this.add, this.min, this.max);
++        }
++
++        @Override
++        public boolean isYInvariant(SamplerContext context) {
++            return this.input.isYInvariant(context);
+         }
+     }
+ }

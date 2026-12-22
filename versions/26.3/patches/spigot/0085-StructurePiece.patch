@@ -1,0 +1,63 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/structure/StructurePiece.java b/src/main/java/net/minecraft/world/level/levelgen/structure/StructurePiece.java
+index 99e6983f2..9479dd27f 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/structure/StructurePiece.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/structure/StructurePiece.java
+@@ -172,10 +172,15 @@ public abstract class StructurePiece {
+         }
+     }
+ 
+-    protected void placeBlock(WorldGenLevel level, BlockState blockState, int x, int y, int z, BoundingBox chunkBB) {
+-        BlockPos blockpos = this.getWorldPos(x, y, z);
++    // PillowMC Wave 5: zero-alloc bounds reject & pooled MutableBlockPos for WorldGenRegion (-464 MiB allocs)
++    private static final net.minecraft.util.IdleScratch<BlockPos.MutableBlockPos> SCRATCH_POS =
++            new net.minecraft.util.IdleScratch<>(BlockPos.MutableBlockPos::new);
+ 
+-        if (chunkBB.isInside(blockpos)) {
++    protected void placeBlock(WorldGenLevel level, BlockState blockState, int x, int y, int z, BoundingBox chunkBB) {
++        int wx = this.getWorldX(x, z);
++        int wy = this.getWorldY(y);
++        int wz = this.getWorldZ(x, z);
++        if (chunkBB.isInside(wx, wy, wz)) {
+             if (this.canBeReplaced(level, x, y, z, chunkBB)) {
+                 if (this.mirror != Mirror.NONE) {
+                     blockState = blockState.mirror(this.mirror);
+@@ -185,6 +190,9 @@ public abstract class StructurePiece {
+                     blockState = blockState.rotate(this.rotation);
+                 }
+ 
++                BlockPos blockpos = level.getClass() == net.minecraft.server.level.WorldGenRegion.class
++                        ? SCRATCH_POS.get().set(wx, wy, wz)
++                        : new BlockPos.MutableBlockPos(wx, wy, wz);
+                 level.setBlock(blockpos, blockState, 2);
+                 // CraftBukkit start - fluid handling is already done if we have a transformer generator access
+                 if (level instanceof org.bukkit.craftbukkit.util.TransformerGeneratorAccess) {
+@@ -242,15 +250,23 @@ public abstract class StructurePiece {
+     }
+ 
+     protected BlockState getBlock(BlockGetter level, int x, int y, int z, BoundingBox chunkBB) {
+-        BlockPos blockpos = this.getWorldPos(x, y, z);
+-
+-        return !chunkBB.isInside(blockpos) ? Blocks.AIR.defaultBlockState() : level.getBlockState(blockpos);
++        int wx = this.getWorldX(x, z);
++        int wy = this.getWorldY(y);
++        int wz = this.getWorldZ(x, z);
++        if (!chunkBB.isInside(wx, wy, wz)) {
++            return Blocks.AIR.defaultBlockState();
++        }
++        BlockPos blockpos = level.getClass() == net.minecraft.server.level.WorldGenRegion.class
++                ? SCRATCH_POS.get().set(wx, wy, wz)
++                : new BlockPos.MutableBlockPos(wx, wy, wz);
++        return level.getBlockState(blockpos);
+     }
+ 
+     protected boolean isInterior(LevelReader level, int x, int y, int z, BoundingBox chunkBB) {
+-        BlockPos blockpos = this.getWorldPos(x, y + 1, z);
+-
+-        return !chunkBB.isInside(blockpos) ? false : blockpos.getY() < level.getHeight(Heightmap.Types.OCEAN_FLOOR_WG, blockpos.getX(), blockpos.getZ());
++        int wx = this.getWorldX(x, z);
++        int wy = this.getWorldY(y + 1);
++        int wz = this.getWorldZ(x, z);
++        return !chunkBB.isInside(wx, wy, wz) ? false : wy < level.getHeight(Heightmap.Types.OCEAN_FLOOR_WG, wx, wz);
+     }
+ 
+     protected void generateAirBox(WorldGenLevel level, BoundingBox chunkBB, int x0, int y0, int z0, int x1, int y1, int z1) {

@@ -160,6 +160,34 @@ PILLOW_API void pillow_upscale_trilinear_4x8x4_unaligned_y(
         int32_t outStrideX,
         int32_t outStrideZ);
 
+PILLOW_API void pillow_upscale_trilinear_4x8x4_squeeze(
+        const float *in,
+        float *out,
+        int32_t cxCount,
+        int32_t cyCount,
+        int32_t czCount,
+        int32_t inStrideX,
+        int32_t inStrideZ,
+        int32_t outStrideX,
+        int32_t outStrideZ,
+        int32_t hasMul,
+        float mul);
+
+PILLOW_API void pillow_upscale_trilinear_4x8x4_unaligned_y_squeeze(
+        const float *in,
+        float *out,
+        int32_t cxCount,
+        int32_t cyCount,
+        int32_t czCount,
+        int32_t minCellOutY,
+        int32_t outSizeY,
+        int32_t inStrideX,
+        int32_t inStrideZ,
+        int32_t outStrideX,
+        int32_t outStrideZ,
+        int32_t hasMul,
+        float mul);
+
 PILLOW_API void pillow_upscale_bilinear_2d_4x4(
         const float *in,
         float *out,
@@ -229,6 +257,42 @@ PILLOW_API int32_t pillow_climate_prepare_cols_5d(
         int64_t *excD5,
         int32_t *prevGroupHints);
 
+/*
+ * Wave 17B: Full-chunk 2D-climate + 3D-depth RTree biome grid resolver.
+ * Quantizes b0..b3/b5, runs 5D depth-group RTree search per column, computes minExcD5 fast-skip,
+ * and resolves all colCount*sizeY cells into outNodeIdx (-1 on tie or out-of-range).
+ * Returns 1 on success with zero ties, 2 on success with >=1 tie, 0 on fallback.
+ */
+PILLOW_API int32_t pillow_climate_resolve_grid_264(
+        const int32_t *bounds,
+        const int64_t *offSq,
+        const int32_t *childStart,
+        const int32_t *childEnd,
+        int32_t nodeCount,
+        int32_t targetDepth0,
+        int32_t targetDepth1,
+        int32_t depthHiDelta,
+        const int32_t *exceptions,
+        const int32_t *excLo,
+        const int32_t *excHi,
+        int32_t excLen,
+        const float *b0,
+        const float *b1,
+        const float *b2,
+        const float *b3,
+        const float *b4,
+        const float *b5,
+        int32_t colCount,
+        int32_t sizeY,
+        int32_t depth2D,
+        int64_t *t0Arr,
+        int64_t *t1Arr,
+        int64_t *t2Arr,
+        int64_t *t3Arr,
+        int64_t *t5Arr,
+        int32_t *outNodeIdx,
+        int32_t *prevGroupHints);
+
 PILLOW_API int32_t pillow_light_bfs_drain(
         int32_t *queue,
         int32_t queueCap,
@@ -282,6 +346,32 @@ PILLOW_API int32_t pillow_pack_light_nibbles(
         uint8_t *dst);
 
 /*
+ * Wave 15D: Native C11 sky-light self-source section seeder directly into lightSlab + BFS queue.
+ * Bit-for-bit identical to ParallelChunkLighter.computeSkySelfSources inner section loop.
+ * outState[0] = new qTail, outState[1] = anyWritten (0/1), outState[2] = anyBelow (0/1).
+ * Returns 0 on success, -1 on invalid arguments.
+ */
+PILLOW_API int32_t pillow_light_sky_self_sources(
+        const int32_t *centerH256,
+        const int32_t *northEdge16,
+        const int32_t *southEdge16,
+        const int32_t *westEdge16,
+        const int32_t *eastEdge16,
+        int32_t secMinY,
+        int32_t minLightY,
+        int32_t secAir,
+        const uint16_t *wFlat4096,
+        const uint8_t *dampTable,
+        const uint8_t *emptyShapeTable,
+        int32_t tableLen,
+        uint8_t *lightSlab,
+        int32_t slabBaseOff,
+        int32_t *queue,
+        int32_t queueCap,
+        int32_t qTail,
+        int32_t *outState);
+
+/*
  * Wave 20: Immutable off-heap packed NoiseStack descriptor + multi-octave volume/shifted kernels
  * and fused mixed-section terrain + NoiseBasedAquifer kernel (strict IEEE-754 0.0 ULP parity).
  */
@@ -302,9 +392,11 @@ typedef struct {
     int32_t p0[257];       /* offset 8248,  size 1028 */
     int32_t p1[257];       /* offset 9276,  size 1028 */
     float g4[2048];        /* offset 10304, size 8192 */
-} PillowPerlinOctave;      /* total size = 18496 bytes */
+    uint32_t permPair[512];/* offset 18496, size 2048: (perm512[i]&255) | ((perm512[i+1]&255)<<8) */
+} PillowPerlinOctave;      /* total size = 20544 bytes */
 
 #define PILLOW_NOISE_FLAG_PURE_PERLIN 1
+#define PILLOW_NOISE_FLAG_STD_GRAD    2
 #define PILLOW_MAX_NOISE_STACK_OCTAVES 64
 #define PILLOW_MAX_CRITICAL_NOISE_STACK_WORK 1048576LL
 #define PILLOW_MAX_CRITICAL_SHIFTED_WORK 524288LL
@@ -340,6 +432,16 @@ PILLOW_API void pillow_noise_stack_volume_masked(
         double xzScale, double yScale, float amplitude,
         const int32_t *colActiveCount, const int32_t *colActiveY,
         int32_t xOuter, int32_t zeroFirst);
+
+PILLOW_API int32_t pillow_lerp_smeared_stacks(
+        float *alphaOut,
+        const void *firstDesc,
+        const void *secondDesc,
+        int32_t minBX, int32_t stepBX, int32_t sizeX,
+        int32_t minBY, int32_t stepBY, int32_t sizeY,
+        int32_t minBZ, int32_t stepBZ, int32_t sizeZ,
+        double xzScale, double yScale, float amplitude,
+        int32_t xOuter);
 
 PILLOW_API void pillow_noise_stack_shifted_y0(
         const double *xs,
@@ -547,6 +649,65 @@ PILLOW_API int32_t pillow_ore_place_columns_264(
         int32_t *outUsedCount,
         int32_t *outStatus);
 
+PILLOW_API int32_t pillow_carve_cave_branch(
+        const double *coords,
+        const int32_t *stepIndices,
+        int32_t count,
+        int32_t mode,
+        int32_t dist,
+        float thickness,
+        double branchFloorLevel,
+        int32_t chunkX,
+        int32_t chunkZ,
+        int32_t maskMinY,
+        int32_t maskMaxY,
+        int32_t maskHeight,
+        int32_t maskMinSecY,
+        uint64_t *maskWords,
+        int32_t maskWordsLen,
+        uint64_t *carvedColumns,
+        int32_t *carvedSectionBits,
+        int32_t *outMeta);
+
+PILLOW_API int32_t pillow_apply_carving_overlay_264(
+        uint16_t *flat,
+        const uint8_t *plainSolidTable,
+        int32_t plainTableLen,
+        const uint8_t *nativeBlocks,
+        int32_t nativeSizeY,
+        int32_t secRelY,
+        int32_t secBot,
+        int32_t chunkMinX,
+        int32_t chunkMinZ,
+        int32_t uncarvableSid,
+        const uint64_t *maskWords,
+        int32_t maskWordsLen,
+        const uint64_t *carvedColumns,
+        const int32_t *carvedSectionBits,
+        int32_t maskMinY,
+        int32_t maskHeight,
+        int32_t maskMinSecY,
+        int32_t secY,
+        int32_t skipSamplingAboveY,
+        int32_t lavaBoundary,
+        int32_t lavaFluidLevel,
+        int32_t globalFluidLevel,
+        int32_t globalFluidKind,
+        int64_t rngSeedLo,
+        int64_t rngSeedHi,
+        int32_t minGridX, int32_t minGridY, int32_t minGridZ,
+        int32_t gridSizeX, int32_t gridSizeY, int32_t gridSizeZ,
+        int32_t *aquiferLocX, int32_t *aquiferLocY, int32_t *aquiferLocZ,
+        int32_t *aquiferFluidLevel, int8_t *aquiferFluidKind,
+        const int32_t *surfaceLevelGrid,
+        int32_t surfMinQX, int32_t surfMinQZ, int32_t surfSizeX, int32_t surfSizeZ,
+        const void *barrierStackPtr, double barrierXzScale, double barrierYScale,
+        const void *floodedStackPtr, const void *spreadStackPtr, const void *lavaStackPtr,
+        const void *shiftStackPtr, const void *erosionStackPtr,
+        const double *fluidScales8, int32_t wayBelowMinY, int32_t exclMode,
+        int32_t *outFluidIdx,
+        int32_t *outState);
+
 PILLOW_API void pillow_normal_noise_y_slice_d(
         double *out,
         const void *descPtr,
@@ -575,6 +736,19 @@ PILLOW_API void *pillow_aes128_cfb8_alloc(const uint8_t *key16, const uint8_t *i
 PILLOW_API int32_t pillow_aes128_cfb8_crypt(
         void *handle, int32_t encrypt, const uint8_t *in, uint8_t *out, int32_t len);
 PILLOW_API void pillow_aes128_cfb8_free(void *handle);
+
+/**
+ * Wave 13A: Native zero-allocation LZ4Block framed compressor (100% wire-compatible
+ * with net.jpountz.lz4.LZ4BlockInputStream, 64 KiB blocks, xxHash32 & 0x0FFFFFFF).
+ * Writes framed blocks + 21-byte EOF trailer starting at dst + dstOff.
+ * Returns final dst offset on success, or -1 on invalid arguments / insufficient dstCap.
+ */
+PILLOW_API int32_t pillow_lz4_compress_framed(
+        const uint8_t *src,
+        int32_t srcLen,
+        uint8_t *dst,
+        int32_t dstOff,
+        int32_t dstCap);
 
 #ifdef __cplusplus
 }

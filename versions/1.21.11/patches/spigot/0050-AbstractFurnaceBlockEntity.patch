@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/block/entity/AbstractFurnaceBlockEntity.java b/src/main/java/net/minecraft/world/level/block/entity/AbstractFurnaceBlockEntity.java
-index 0d48b5c75..7ec335342 100644
+index 0d48b5c75..d55a41521 100644
 --- a/src/main/java/net/minecraft/world/level/block/entity/AbstractFurnaceBlockEntity.java
 +++ b/src/main/java/net/minecraft/world/level/block/entity/AbstractFurnaceBlockEntity.java
 @@ -28,6 +28,9 @@ import net.minecraft.world.item.Item;
@@ -101,7 +101,7 @@ index 0d48b5c75..7ec335342 100644
                  }
              } else {
                  entity.cookingTimer = 0;
-@@ -284,70 +322,105 @@ public abstract class AbstractFurnaceBlockEntity extends BaseContainerBlockEntit
+@@ -284,70 +322,111 @@ public abstract class AbstractFurnaceBlockEntity extends BaseContainerBlockEntit
  
      }
  
@@ -188,6 +188,15 @@ index 0d48b5c75..7ec335342 100644
  
 -            result = furnaceSmeltEvent.getResult();
 -            itemstack1 = CraftItemStack.asNMSCopy(result);
+-
+-            if (!itemstack1.isEmpty()) {
+-                if (itemstack2.isEmpty()) {
+-                    items.set(2, itemstack1.copy());
+-                } else if (CraftItemStack.asCraftMirror(itemstack2).isSimilar(result)) {
+-                    itemstack2.grow(itemstack1.getCount());
+-                } else {
+-                    return false;
+-                }
 +            // Re-acquire live entity.items, maxStackSize, and input/output slots after plugin callbacks.
 +            items = entity.items;
 +            liveInput = items.get(0);
@@ -195,34 +204,9 @@ index 0d48b5c75..7ec335342 100644
 +                    || !ItemStack.isSameItemSameComponents(liveInput, preEventInput)
 +                    || (recipe != null && !recipe.input().test(liveInput))) {
 +                return false;
-+            }
+             }
 +            maxStackSize = entity.getMaxStackSize();
 +            itemstack2 = items.get(2);
- 
--            if (!itemstack1.isEmpty()) {
-+            bukkitResult = furnaceSmeltEvent.getResult();
-+            result = CraftItemStack.asNMSCopy(bukkitResult);
-+
-+            if (!result.isEmpty()) {
-+                int maxResultStack = Math.min(maxStackSize, result.getMaxStackSize());
-                 if (itemstack2.isEmpty()) {
--                    items.set(2, itemstack1.copy());
--                } else if (CraftItemStack.asCraftMirror(itemstack2).isSimilar(result)) {
--                    itemstack2.grow(itemstack1.getCount());
-+                    if (result.getCount() > maxResultStack) {
-+                        return false;
-+                    }
-+                    items.set(2, result.copy());
-+                } else if (CraftItemStack.asCraftMirror(itemstack2).isSimilar(bukkitResult)) {
-+                    if ((long) itemstack2.getCount() + (long) result.getCount() > (long) maxResultStack) {
-+                        return false;
-+                    }
-+                    itemstack2.grow(result.getCount());
-                 } else {
-                     return false;
-                 }
-             }
-+        }
  
 -            /*
 -            if (itemstack2.isEmpty()) {
@@ -232,11 +216,35 @@ index 0d48b5c75..7ec335342 100644
 -            }
 -            */
 -            // CraftBukkit end
--
++            ItemStack recipeResult = result;
++            bukkitResult = furnaceSmeltEvent.getResult();
++            result = CraftItemStack.asNMSCopy(bukkitResult);
+ 
 -            if (itemstack.is(Blocks.WET_SPONGE.asItem()) && !((ItemStack) items.get(1)).isEmpty() && ((ItemStack) items.get(1)).is(Items.BUCKET)) {
 -                items.set(1, new ItemStack(Items.WATER_BUCKET));
--            }
--
++            if (!result.isEmpty()) {
++                if (!itemstack2.isEmpty() && !CraftItemStack.asCraftMirror(itemstack2).isSimilar(bukkitResult)) {
++                    return false;
++                }
++                int existing = itemstack2.getCount();
++                int maxResultStack = Math.min(maxStackSize, result.getMaxStackSize());
++                long total = (long) existing + (long) result.getCount();
++                if (total > (long) maxResultStack) {
++                    if ((long) existing + (long) recipeResult.getCount() > (long) Math.min(maxStackSize, recipeResult.getMaxStackSize())) {
++                        return false; // The slot is full, so canBurn() stops the furnace as well.
++                    }
++                    // Only the plugin's larger result does not fit. canBurn() cannot see that, so refusing here would
++                    // burn fuel forever. Overfill as stock does, up to the largest stack that can be saved.
++                    total = Math.min(total, (long) Math.max(maxResultStack, net.minecraft.world.item.Item.ABSOLUTE_MAX_STACK_SIZE));
++                }
++                ItemStack output = itemstack2.isEmpty() ? result.copy() : itemstack2;
++                output.setCount((int) total);
++                if (output != itemstack2) {
++                    items.set(2, output);
++                }
+             }
++        }
+ 
 -            itemstack.shrink(1);
 -            return true;
 -        } else {

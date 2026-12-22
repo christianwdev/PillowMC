@@ -1,0 +1,1438 @@
+diff --git a/src/main/java/net/minecraft/world/level/biome/Climate.java b/src/main/java/net/minecraft/world/level/biome/Climate.java
+index e55b0fc..75a3575 100644
+--- a/src/main/java/net/minecraft/world/level/biome/Climate.java
++++ b/src/main/java/net/minecraft/world/level/biome/Climate.java
+@@ -52,11 +52,801 @@ public class Climate {
+     protected static final class RTree<T> {
+ 
+         private static final int CHILDREN_PER_NODE = 19;
+-        private final Climate.RTree.Node<T> root;
+-        private final ThreadLocal<@Nullable Climate.RTree.Leaf<T>> lastResult = new ThreadLocal();
++        private static final class SearchState {
++            int lastLeaf = -1;
++            long bestDist;
++            int bestNode;
++            boolean tied;
++            final int[] stackStart = new int[64];
++            final int[] stackEnd = new int[64];
++        }
++        private static final ThreadLocal<SearchState> SEARCH_STATE = ThreadLocal.withInitial(SearchState::new);
++        // PillowMC: drop redundant object-tree root after flattening into flatBounds/flatBoundsInt (~1.5 MiB saved);
++        // lazily rebuilt only if test-only custom DistanceMetric search is invoked.
++        private volatile Climate.RTree.@Nullable Node<T> root;
++        private volatile @Nullable ThreadLocal<Climate.RTree.@Nullable Leaf<T>> lastResult;
++        // PillowMC: flat BFS-ordered primitive arrays; compact int[12] bounds (48 bytes = 1 cache line, ordered [t4,t0,t1,t2,t3,t5]) halve L1/L2 footprint and drop redundant long[] flatBounds!
++        private final long @Nullable [] flatBounds;   // allocated only when node bounds exceed int range; 12 longs per node: min0,max0, ..., min5,max5
++        private final int @Nullable [] flatBoundsInt; // 12 ints per node in exact check order: t4, t0, t1, t2, t3, t5
++        private final long[] flatOffsetSq;     // precomputed distance^2 for dimension 6 (target=0)
++        private final int[] flatChildStart;    // >=0: first child index; <0: leaf (~leafIndex)
++        private final int[] flatChildEnd;      // exclusive end child index for internal nodes
++        private final Object[] flatLeaves;
++        private final long globalMinDepth;
++        private final long globalMaxDepth;
++        private record DepthGroups(int first, int second, int[] exceptions, int[] excLo, int[] excHi,
++                java.lang.foreign.MemorySegment excSeg, java.lang.foreign.MemorySegment excLoSeg, java.lang.foreign.MemorySegment excHiSeg) {}
++        private final @Nullable DepthGroups depthGroups;
++        private final java.lang.foreign.@Nullable MemorySegment flatBoundsIntSeg;
++        private final java.lang.foreign.MemorySegment flatOffsetSqSeg;
++        private final java.lang.foreign.MemorySegment flatChildStartSeg;
++        private final java.lang.foreign.MemorySegment flatChildEndSeg;
++        private final ThreadLocal<int[]> flatLastLeaf = ThreadLocal.withInitial(() -> new int[]{-1});
+ 
+         private RTree(Climate.RTree.Node<T> root) {
+-            this.root = root;
++            // Flatten tree in BFS order so sibling nodes are contiguous in memory; do not retain object-tree root.
++            ArrayList<Climate.RTree.Node<T>> queue = new ArrayList<>(256);
++            queue.add(root);
++            int qHead = 0;
++            int leafCount = 0;
++            boolean fitsInt = true;
++            boolean safePrepared = true;
++            while (qHead < queue.size()) {
++                Climate.RTree.Node<T> n = queue.get(qHead++);
++                Climate.Parameter[] ps = n.parameterSpace;
++                for (int d = 0; d < 6; ++d) {
++                    long lo = ps[d].min();
++                    long hi = ps[d].max();
++                    if (lo < -1_000_000_000L || hi > 1_000_000_000L) {
++                        fitsInt = false;
++                    }
++                    if (lo < -PREPARED_SAFE_BOUND || hi > PREPARED_SAFE_BOUND) {
++                        safePrepared = false;
++                    }
++                }
++                if (ps[6].min() < -PREPARED_SAFE_BOUND || ps[6].max() > PREPARED_SAFE_BOUND) {
++                    safePrepared = false;
++                }
++                if (n instanceof Climate.RTree.SubTree<T> st) {
++                    for (Climate.RTree.Node<T> ch : st.children) {
++                        queue.add(ch);
++                    }
++                } else {
++                    leafCount++;
++                }
++            }
++            int nodeCount = queue.size();
++            final int[] bi = fitsInt ? new int[nodeCount * 12] : null;
++            final long[] bl = fitsInt ? null : new long[nodeCount * 12];
++            this.flatBoundsInt = bi;
++            this.flatBounds = bl;
++            this.flatOffsetSq = new long[nodeCount];
++            this.flatChildStart = new int[nodeCount];
++            this.flatChildEnd = new int[nodeCount];
++            this.flatLeaves = new Object[leafCount];
++
++            // Assign child index ranges using second BFS pass
++            int nextChild = 1;
++            int nextLeaf = 0;
++            long minD4 = Long.MAX_VALUE;
++            long maxD4 = Long.MIN_VALUE;
++            for (int idx = 0; idx < nodeCount; ++idx) {
++                Climate.RTree.Node<T> n = queue.get(idx);
++                int base = idx * 12;
++                Climate.Parameter[] ps = n.parameterSpace;
++                if (bi != null) {
++                    // Exact pruning order: t4, t0, t1, t2, t3, t5 -> fits in 48 bytes (1 cache line per node!)
++                    // 26.4 Parameter.distance(t) = (t - max + 1) > 0 ? (t - max + 1) : max(min - t, 0),
++                    // which is identically max(max(t - (max - 1), min - t), 0) for all min <= max.
++                    bi[base]      = (int) ps[4].min();
++                    bi[base + 1]  = (int) (ps[4].max() - 1L);
++                    bi[base + 2]  = (int) ps[0].min();
++                    bi[base + 3]  = (int) (ps[0].max() - 1L);
++                    bi[base + 4]  = (int) ps[1].min();
++                    bi[base + 5]  = (int) (ps[1].max() - 1L);
++                    bi[base + 6]  = (int) ps[2].min();
++                    bi[base + 7]  = (int) (ps[2].max() - 1L);
++                    bi[base + 8]  = (int) ps[3].min();
++                    bi[base + 9]  = (int) (ps[3].max() - 1L);
++                    bi[base + 10] = (int) ps[5].min();
++                    bi[base + 11] = (int) (ps[5].max() - 1L);
++                } else {
++                    for (int d = 0; d < 6; ++d) {
++                        bl[base + (d << 1)] = ps[d].min();
++                        bl[base + (d << 1) + 1] = ps[d].max() - 1L;
++                    }
++                }
++                long offD = ps[6].distance(0L);
++                this.flatOffsetSq[idx] = offD * offD;
++                if (n instanceof Climate.RTree.SubTree<T> st) {
++                    int len = st.children.length;
++                    this.flatChildStart[idx] = nextChild;
++                    this.flatChildEnd[idx] = nextChild + len;
++                    nextChild += len;
++                } else {
++                    Climate.RTree.Leaf<T> lf = (Climate.RTree.Leaf<T>) n;
++                    this.flatLeaves[nextLeaf] = lf.value;
++                    this.flatChildStart[idx] = ~nextLeaf;
++                    this.flatChildEnd[idx] = -1;
++                    if (ps[4].min() < minD4) minD4 = ps[4].min();
++                    if (ps[4].max() > maxD4) maxD4 = ps[4].max();
++                    nextLeaf++;
++                }
++            }
++            this.globalMinDepth = minD4;
++            this.globalMaxDepth = maxD4 - 1L;
++            this.depthGroups = safePrepared ? findDepthGroups() : null;
++            this.flatBoundsIntSeg = bi != null ? java.lang.foreign.MemorySegment.ofArray(bi) : null;
++            this.flatOffsetSqSeg = java.lang.foreign.MemorySegment.ofArray(this.flatOffsetSq);
++            this.flatChildStartSeg = java.lang.foreign.MemorySegment.ofArray(this.flatChildStart);
++            this.flatChildEndSeg = java.lang.foreign.MemorySegment.ofArray(this.flatChildEnd);
++        }
++
++        // Provable zero-overflow bound for prepared 5D+depth search:
++        // every tree bound (dims 0..6) and target coordinate (dims 0..5) in [-5e8, +5e8] guarantees
++        // each 1D distance <= 1e9 (fits signed int, d^2 <= 1e18), offset <= 5e8 (offSq <= 2.5e17),
++        // and total 7D sum <= 6.25e18 < Long.MAX_VALUE (9.22e18).
++        private static final long PREPARED_SAFE_BOUND = 500_000_000L;
++
++        // Most Overworld entries use two point depths. Discover these from
++        // the loaded tree and fall back for more complicated custom biome sets.
++        private @Nullable DepthGroups findDepthGroups() {
++            if (this.flatBoundsInt == null || this.flatLeaves.length < 32) return null;
++            int[] leaves = new int[8];
++            var counts = new java.util.HashMap<Integer, Integer>();
++            for (int node = 0; node < this.flatChildStart.length; node++) {
++                if (this.flatChildStart[node] >= 0) continue;
++                int low = this.flatBoundsInt[node * 12];
++                if (low - 1 == this.flatBoundsInt[node * 12 + 1]) counts.merge(low, 1, Integer::sum);
++                if (counts.size() > leaves.length + 2) return null;
++            }
++            int[] depths = counts.entrySet().stream().filter(e -> e.getValue() > leaves.length)
++                    .mapToInt(e -> e.getKey()).toArray();
++            if (depths.length != 2) return null;
++            int count = 0;
++            for (int node = 0; node < this.flatChildStart.length; node++) {
++                if (this.flatChildStart[node] >= 0) continue;
++                int low = this.flatBoundsInt[node * 12];
++                int high = this.flatBoundsInt[node * 12 + 1];
++                if (low - 1 == high && (low == depths[0] || low == depths[1])) continue;
++                if (count == leaves.length) return null;
++                leaves[count++] = node;
++            }
++            int[] exc = Arrays.copyOf(leaves, count);
++            int[] excLo = new int[count];
++            int[] excHi = new int[count];
++            for (int e = 0; e < count; ++e) {
++                int b = exc[e] * 12;
++                excLo[e] = this.flatBoundsInt[b];
++                excHi[e] = this.flatBoundsInt[b + 1];
++            }
++            return new DepthGroups(depths[0], depths[1], exc, excLo, excHi,
++                    java.lang.foreign.MemorySegment.ofArray(exc),
++                    java.lang.foreign.MemorySegment.ofArray(excLo),
++                    java.lang.foreign.MemorySegment.ofArray(excHi));
++        }
++
++        public boolean hasColumnDepthGroups() {
++            return this.depthGroups != null && this.flatBoundsInt != null;
++        }
++
++        public int depthGroupExceptionCount() {
++            return this.depthGroups != null ? this.depthGroups.exceptions.length : 0;
++        }
++
++        public boolean prepareColumns5DNative(
++                long[] t0Arr, long[] t1Arr, long[] t2Arr, long[] t3Arr, long[] t5Arr, int colCount,
++                int[] g0Node, long[] g0D5, boolean[] g0Tied, byte[] g0TiedB,
++                int[] g1Node, long[] g1D5, boolean[] g1Tied, byte[] g1TiedB,
++                long[] excD5, int[] prevGroupHints) {
++            DepthGroups groups = this.depthGroups;
++            final int[] bi = this.flatBoundsInt;
++            if (groups == null || bi == null || colCount <= 0 || colCount > 1024
++                    || !net.minecraft.util.PillowNativeSimd.hasClimateCols5d()) {
++                return false;
++            }
++            int nodeCount = this.flatChildStart.length;
++            if (nodeCount <= 0 || nodeCount > 262_144
++                    || (long) colCount * ((long) nodeCount + (long) groups.exceptions.length)
++                            > net.minecraft.util.PillowNativeSimd.MAX_CRITICAL_CLIMATE_WORK) {
++                return false;
++            }
++            boolean ok = net.minecraft.util.PillowNativeSimd.climatePrepareCols5d(
++                    bi, this.flatOffsetSq, this.flatChildStart, this.flatChildEnd, nodeCount,
++                    groups.first, groups.second, -1, groups.exceptions, groups.exceptions.length,
++                    t0Arr, t1Arr, t2Arr, t3Arr, t5Arr, colCount,
++                    g0Node, g0D5, g0TiedB,
++                    g1Node, g1D5, g1TiedB,
++                    excD5, prevGroupHints);
++            if (!ok) {
++                java.util.Arrays.fill(g0Node, 0, colCount, -1);
++                prevGroupHints[0] = -1;
++                prevGroupHints[1] = -1;
++                return false;
++            }
++            for (int c = 0; c < colCount; ++c) {
++                g0Tied[c] = g0TiedB[c] != 0;
++                g1Tied[c] = g1TiedB[c] != 0;
++            }
++            return true;
++        }
++
++        // PillowMC Wave 17B: resolve entire colCount*sizeY biome grid in one zero-alloc native C11 call
++        public int resolveGrid264Native(
++                float[] b0, java.lang.foreign.MemorySegment b0Seg,
++                float[] b1, java.lang.foreign.MemorySegment b1Seg,
++                float[] b2, java.lang.foreign.MemorySegment b2Seg,
++                float[] b3, java.lang.foreign.MemorySegment b3Seg,
++                float[] b4, java.lang.foreign.MemorySegment b4Seg,
++                float[] b5, java.lang.foreign.MemorySegment b5Seg,
++                int colCount, int sizeY, boolean depth2D,
++                long[] t0Arr, java.lang.foreign.MemorySegment t0Seg,
++                long[] t1Arr, java.lang.foreign.MemorySegment t1Seg,
++                long[] t2Arr, java.lang.foreign.MemorySegment t2Seg,
++                long[] t3Arr, java.lang.foreign.MemorySegment t3Seg,
++                long[] t5Arr, java.lang.foreign.MemorySegment t5Seg,
++                int[] outNodeIdx, java.lang.foreign.MemorySegment outNodeIdxSeg,
++                int[] prevGroupHints, java.lang.foreign.MemorySegment prevGroupHintsSeg) {
++            DepthGroups groups = this.depthGroups;
++            final int[] bi = this.flatBoundsInt;
++            if (groups == null || bi == null || this.flatBoundsIntSeg == null
++                    || colCount <= 0 || colCount > 1024 || sizeY <= 0
++                    || groups.exceptions.length > 8
++                    || !net.minecraft.util.PillowNativeSimd.hasClimateResolveGrid264()) {
++                return 0;
++            }
++            int nodeCount = this.flatChildStart.length;
++            int gridCells = depth2D ? colCount : colCount * sizeY;
++            if (nodeCount <= 0 || nodeCount > 262_144
++                    || (long) colCount * ((long) nodeCount + (long) groups.exceptions.length) + (long) gridCells
++                            > net.minecraft.util.PillowNativeSimd.MAX_CRITICAL_CLIMATE_WORK) {
++                return 0;
++            }
++            int res = net.minecraft.util.PillowNativeSimd.climateResolveGrid264Segments(
++                    bi, this.flatBoundsIntSeg,
++                    this.flatOffsetSq, this.flatOffsetSqSeg,
++                    this.flatChildStart, this.flatChildStartSeg,
++                    this.flatChildEnd, this.flatChildEndSeg,
++                    nodeCount, groups.first, groups.second, -1,
++                    groups.exceptions, groups.excSeg,
++                    groups.excLo, groups.excLoSeg,
++                    groups.excHi, groups.excHiSeg,
++                    groups.exceptions.length,
++                    b0, b0Seg, b1, b1Seg, b2, b2Seg, b3, b3Seg, b4, b4Seg, b5, b5Seg,
++                    colCount, sizeY, depth2D,
++                    t0Arr, t0Seg, t1Arr, t1Seg, t2Arr, t2Seg, t3Arr, t3Seg, t5Arr, t5Seg,
++                    outNodeIdx, outNodeIdxSeg, prevGroupHints, prevGroupHintsSeg);
++            if (res == 0) {
++                prevGroupHints[0] = -1;
++                prevGroupHints[1] = -1;
++            }
++            return res;
++        }
++
++        @SuppressWarnings("unchecked")
++        public T leafAtNode(int node) {
++            return (T) this.flatLeaves[~this.flatChildStart[node]];
++        }
++
++        public void prepareColumn5D(
++                int col, long t0, long t1, long t2, long t3, long t5,
++                int[] g0Node, long[] g0D5, boolean[] g0Tied,
++                int[] g1Node, long[] g1D5, boolean[] g1Tied,
++                long[] excD5, int[] prevGroupHints) {
++            DepthGroups groups = this.depthGroups;
++            final int[] bi = this.flatBoundsInt;
++            if (groups == null || bi == null
++                    || t0 < -PREPARED_SAFE_BOUND || t0 > PREPARED_SAFE_BOUND
++                    || t1 < -PREPARED_SAFE_BOUND || t1 > PREPARED_SAFE_BOUND
++                    || t2 < -PREPARED_SAFE_BOUND || t2 > PREPARED_SAFE_BOUND
++                    || t3 < -PREPARED_SAFE_BOUND || t3 > PREPARED_SAFE_BOUND
++                    || t5 < -PREPARED_SAFE_BOUND || t5 > PREPARED_SAFE_BOUND) {
++                g0Node[col] = -2;
++                return;
++            }
++            final int i0 = (int) t0, i1 = (int) t1, i2 = (int) t2, i3 = (int) t3, i5 = (int) t5;
++            SearchState st = SEARCH_STATE.get();
++
++            this.searchGroup5D(groups.first, i0, i1, i2, i3, i5, prevGroupHints[0], st);
++            g0Node[col] = st.bestNode;
++            g0D5[col] = st.bestDist;
++            g0Tied[col] = st.tied;
++            if (st.bestNode >= 0) prevGroupHints[0] = st.bestNode;
++
++            this.searchGroup5D(groups.second, i0, i1, i2, i3, i5, prevGroupHints[1], st);
++            g1Node[col] = st.bestNode;
++            g1D5[col] = st.bestDist;
++            g1Tied[col] = st.tied;
++            if (st.bestNode >= 0) prevGroupHints[1] = st.bestNode;
++
++            final int[] exc = groups.exceptions;
++            final int excLen = exc.length;
++            final int excBase = col * excLen;
++            final long[] offSq = this.flatOffsetSq;
++            for (int e = 0; e < excLen; ++e) {
++                excD5[excBase + e] = nodeDist5DInt(bi, offSq, exc[e], i0, i1, i2, i3, i5);
++            }
++        }
++
++        @SuppressWarnings("unchecked")
++        public @Nullable T lookupPreparedColumn(
++                int col, long t4,
++                int[] g0Node, long[] g0D5, boolean[] g0Tied,
++                int[] g1Node, long[] g1D5, boolean[] g1Tied,
++                long[] excD5, int[] sharedHint) {
++            final int n0 = g0Node[col];
++            final int n1 = g1Node[col];
++            if (n0 < 0 || n1 < 0 || t4 < -PREPARED_SAFE_BOUND || t4 > PREPARED_SAFE_BOUND) {
++                return null;
++            }
++            final DepthGroups groups = this.depthGroups;
++            final long dd0 = t4 >= groups.first ? (t4 - groups.first + 1L) : (groups.first - t4);
++            final long d0 = g0D5[col] + dd0 * dd0;
++            final long dd1 = t4 >= groups.second ? (t4 - groups.second + 1L) : (groups.second - t4);
++            final long d1 = g1D5[col] + dd1 * dd1;
++
++            long bestD;
++            int bestNode;
++            boolean bestTied;
++            if (d0 < d1) {
++                bestD = d0;
++                bestNode = n0;
++                bestTied = g0Tied[col];
++            } else if (d1 < d0) {
++                bestD = d1;
++                bestNode = n1;
++                bestTied = g1Tied[col];
++            } else {
++                bestD = d0;
++                bestNode = n0;
++                bestTied = true;
++            }
++
++            final int[] exc = groups.exceptions;
++            final int excLen = exc.length;
++            if (excLen > 0) {
++                final int[] excLo = groups.excLo;
++                final int[] excHi = groups.excHi;
++                final int excBase = col * excLen;
++                for (int e = 0; e < excLen; ++e) {
++                    long dd = Math.max(Math.max(t4 - excHi[e], excLo[e] - t4), 0L);
++                    long de = excD5[excBase + e] + dd * dd;
++                    if (de < bestD) {
++                        bestD = de;
++                        bestNode = exc[e];
++                        bestTied = false;
++                    } else if (de == bestD) {
++                        bestTied = true;
++                    }
++                }
++            }
++            if (bestTied) {
++                return null;
++            }
++            sharedHint[0] = bestNode;
++            return (T) this.flatLeaves[~this.flatChildStart[bestNode]];
++        }
++
++        private static long nodeDist5DInt(int[] bounds, long[] offsetSq, int idx, int i0, int i1, int i2, int i3, int i5) {
++            int b = idx * 12;
++            long d;
++            long sum = offsetSq[idx];
++            d = Math.max(Math.max(i0 - bounds[b + 3], bounds[b + 2] - i0), 0); sum += d * d;
++            d = Math.max(Math.max(i1 - bounds[b + 5], bounds[b + 4] - i1), 0); sum += d * d;
++            d = Math.max(Math.max(i2 - bounds[b + 7], bounds[b + 6] - i2), 0); sum += d * d;
++            d = Math.max(Math.max(i3 - bounds[b + 9], bounds[b + 8] - i3), 0); sum += d * d;
++            d = Math.max(Math.max(i5 - bounds[b + 11], bounds[b + 10] - i5), 0); sum += d * d;
++            return sum;
++        }
++
++        private void searchGroup5D(int targetDepth, int i0, int i1, int i2, int i3, int i5, int hintNode, SearchState st) {
++            final int[] bounds = this.flatBoundsInt;
++            final long[] offSq = this.flatOffsetSq;
++            final int[] childStart = this.flatChildStart;
++            final int[] childEnd = this.flatChildEnd;
++
++            int bestNode = -1;
++            long bestDist = Long.MAX_VALUE;
++            boolean tied = false;
++            final int targetEffHi = targetDepth - 1;
++            if (hintNode >= 0 && childStart[hintNode] < 0) {
++                int hb = hintNode * 12;
++                if (bounds[hb] == targetDepth && bounds[hb + 1] == targetEffHi) {
++                    bestNode = hintNode;
++                    bestDist = nodeDist5DInt(bounds, offSq, hintNode, i0, i1, i2, i3, i5);
++                }
++            }
++
++            int start = childStart[0];
++            if (start < 0) {
++                if (bounds[0] == targetDepth && bounds[1] == targetEffHi) {
++                    st.bestNode = 0;
++                    st.bestDist = nodeDist5DInt(bounds, offSq, 0, i0, i1, i2, i3, i5);
++                    st.tied = false;
++                } else {
++                    st.bestNode = -1;
++                    st.bestDist = Long.MAX_VALUE;
++                    st.tied = true;
++                }
++                return;
++            }
++
++            final int[] stackStart = st.stackStart;
++            final int[] stackEnd = st.stackEnd;
++            int sp = 0;
++            int cur = start;
++            int end = childEnd[0];
++
++            while (true) {
++                while (cur < end) {
++                    int c = cur++;
++                    int b = c * 12;
++                    if (targetDepth < bounds[b] || targetEffHi > bounds[b + 1]) continue;
++                    int cs = childStart[c];
++                    if (cs < 0) {
++                        if (bounds[b] != targetDepth || bounds[b + 1] != targetEffHi || c == bestNode) continue;
++                    }
++                    long sum = offSq[c];
++                    if (tied ? sum >= bestDist : sum > bestDist) continue;
++                    int d = Math.max(Math.max(i0 - bounds[b + 3], bounds[b + 2] - i0), 0);
++                    sum += (long) d * d;
++                    if (tied ? sum >= bestDist : sum > bestDist) continue;
++                    d = Math.max(Math.max(i1 - bounds[b + 5], bounds[b + 4] - i1), 0);
++                    sum += (long) d * d;
++                    if (tied ? sum >= bestDist : sum > bestDist) continue;
++                    d = Math.max(Math.max(i2 - bounds[b + 7], bounds[b + 6] - i2), 0);
++                    sum += (long) d * d;
++                    if (tied ? sum >= bestDist : sum > bestDist) continue;
++                    d = Math.max(Math.max(i3 - bounds[b + 9], bounds[b + 8] - i3), 0);
++                    sum += (long) d * d;
++                    if (tied ? sum >= bestDist : sum > bestDist) continue;
++                    d = Math.max(Math.max(i5 - bounds[b + 11], bounds[b + 10] - i5), 0);
++                    sum += (long) d * d;
++                    if (tied ? sum >= bestDist : sum > bestDist) continue;
++
++                    if (cs < 0) {
++                        if (sum < bestDist) {
++                            bestDist = sum;
++                            bestNode = c;
++                            tied = false;
++                        } else {
++                            tied = true;
++                        }
++                    } else {
++                        if (cur < end) {
++                            stackStart[sp] = cur;
++                            stackEnd[sp] = end;
++                            ++sp;
++                        }
++                        cur = cs;
++                        end = childEnd[c];
++                    }
++                }
++                if (sp == 0) {
++                    break;
++                }
++                --sp;
++                cur = stackStart[sp];
++                end = stackEnd[sp];
++            }
++            st.bestNode = bestNode;
++            st.bestDist = bestDist;
++            st.tied = tied;
++        }
++
++        public long getGlobalMinDepth() {
++            return this.globalMinDepth;
++        }
++
++        public long getGlobalMaxDepth() {
++            return this.globalMaxDepth;
++        }
++
++        public boolean isLeafAtGlobalMinDepth(int nodeIdx) {
++            if (nodeIdx < 0) {
++                return false;
++            }
++            long lo = this.flatBoundsInt != null ? this.flatBoundsInt[nodeIdx * 12] : this.flatBounds[nodeIdx * 12 + 8];
++            return lo == this.globalMinDepth;
++        }
++
++        public boolean isLeafAtGlobalMaxDepth(int nodeIdx) {
++            if (nodeIdx < 0) {
++                return false;
++            }
++            long hi = this.flatBoundsInt != null ? this.flatBoundsInt[nodeIdx * 12 + 1] : this.flatBounds[nodeIdx * 12 + 9];
++            return hi == this.globalMaxDepth;
++        }
++
++        @SuppressWarnings("unchecked")
++        public T searchFast(long t0, long t1, long t2, long t3, long t4, long t5) {
++            return this.searchFastWithHint(t0, t1, t2, t3, t4, t5, this.flatLastLeaf.get());
++        }
++
++        @SuppressWarnings("unchecked")
++        public T searchFastWithHint(long t0, long t1, long t2, long t3, long t4, long t5, int[] lastArr) {
++            int bestNode = lastArr[0];
++            final int[] bi = this.flatBoundsInt;
++            long bestDist;
++            if (bi != null && (t0 | t1 | t2 | t3 | t4 | t5) >= -1_000_000_000L
++                    && t0 >= -1_000_000_000L && t0 <= 1_000_000_000L
++                    && t1 >= -1_000_000_000L && t1 <= 1_000_000_000L
++                    && t2 >= -1_000_000_000L && t2 <= 1_000_000_000L
++                    && t3 >= -1_000_000_000L && t3 <= 1_000_000_000L
++                    && t4 >= -1_000_000_000L && t4 <= 1_000_000_000L
++                    && t5 >= -1_000_000_000L && t5 <= 1_000_000_000L) {
++                final int i0 = (int) t0, i1 = (int) t1, i2 = (int) t2, i3 = (int) t3, i4 = (int) t4, i5 = (int) t5;
++                if (bestNode >= 0) {
++                    bestDist = nodeDistFullInt(bi, this.flatOffsetSq, bestNode, i0, i1, i2, i3, i4, i5);
++                    if (bestDist == 0L) {
++                        return (T) this.flatLeaves[~this.flatChildStart[bestNode]];
++                    }
++                    if (t4 <= this.globalMinDepth) {
++                        long dd = this.globalMinDepth - t4;
++                        if (bestDist == dd * dd) {
++                            return (T) this.flatLeaves[~this.flatChildStart[bestNode]];
++                        }
++                    } else if (t4 >= this.globalMaxDepth) {
++                        long dd = t4 - this.globalMaxDepth;
++                        if (bestDist == dd * dd) {
++                            return (T) this.flatLeaves[~this.flatChildStart[bestNode]];
++                        }
++                    }
++                } else {
++                    bestDist = Long.MAX_VALUE;
++                }
++                // If depth alone rules out every grouped leaf, only the exceptions
++                // can improve the hint. Equal distances always keep the hint.
++                DepthGroups groups = this.depthGroups;
++                if (bestNode >= 0 && groups != null && bestDist >= 0) {
++                    long df = t4 >= groups.first ? (t4 - groups.first + 1L) : (groups.first - t4);
++                    long ds = t4 >= groups.second ? (t4 - groups.second + 1L) : (groups.second - t4);
++                    long nearest = Math.min(df, ds);
++                    if (bestDist <= nearest * nearest) {
++                        boolean wins = true;
++                        for (int node : groups.exceptions) {
++                            if (nodeDistFullInt(bi, this.flatOffsetSq, node, i0, i1, i2, i3, i4, i5) < bestDist) {
++                                wins = false;
++                                break;
++                            }
++                        }
++                        if (wins) return (T) this.flatLeaves[~this.flatChildStart[bestNode]];
++                    }
++                }
++                SearchState st = SEARCH_STATE.get();
++                st.bestDist = bestDist;
++                int found = this.searchFlatNodeInt(0, i0, i1, i2, i3, i4, i5, bestNode, st);
++                lastArr[0] = found;
++                return (T) this.flatLeaves[~this.flatChildStart[found]];
++            }
++
++            if (bestNode >= 0) {
++                bestDist = bi != null
++                        ? nodeDistFullIntAsLong(bi, this.flatOffsetSq, bestNode, t0, t1, t2, t3, t4, t5)
++                        : nodeDistFull(this.flatBounds, this.flatOffsetSq, bestNode, t0, t1, t2, t3, t4, t5);
++                if (bestDist == 0L) {
++                    return (T) this.flatLeaves[~this.flatChildStart[bestNode]];
++                }
++                // PillowMC: exact mathematical lower bound for out-of-range depth (e.g. all sky/deep-underground Y levels)
++                if (t4 <= this.globalMinDepth) {
++                    long dd = this.globalMinDepth - t4;
++                    if (bestDist == dd * dd) {
++                        return (T) this.flatLeaves[~this.flatChildStart[bestNode]];
++                    }
++                } else if (t4 >= this.globalMaxDepth) {
++                    long dd = t4 - this.globalMaxDepth;
++                    if (bestDist == dd * dd) {
++                        return (T) this.flatLeaves[~this.flatChildStart[bestNode]];
++                    }
++                }
++            } else {
++                bestDist = Long.MAX_VALUE;
++            }
++            SearchState st = SEARCH_STATE.get();
++            st.bestDist = bestDist;
++            int found = bi != null
++                    ? this.searchFlatNodeIntAsLong(0, t0, t1, t2, t3, t4, t5, bestNode, st)
++                    : this.searchFlatNode(0, t0, t1, t2, t3, t4, t5, bestNode, st);
++            lastArr[0] = found;
++            return (T) this.flatLeaves[~this.flatChildStart[found]];
++        }
++
++        private static long nodeDistFullInt(int[] bounds, long[] offsetSq, int idx, int i0, int i1, int i2, int i3, int i4, int i5) {
++            int b = idx * 12;
++            long d;
++            long sum = offsetSq[idx];
++            d = Math.max(Math.max(i4 - bounds[b + 1], bounds[b] - i4), 0); sum += d * d;
++            d = Math.max(Math.max(i0 - bounds[b + 3], bounds[b + 2] - i0), 0); sum += d * d;
++            d = Math.max(Math.max(i1 - bounds[b + 5], bounds[b + 4] - i1), 0); sum += d * d;
++            d = Math.max(Math.max(i2 - bounds[b + 7], bounds[b + 6] - i2), 0); sum += d * d;
++            d = Math.max(Math.max(i3 - bounds[b + 9], bounds[b + 8] - i3), 0); sum += d * d;
++            d = Math.max(Math.max(i5 - bounds[b + 11], bounds[b + 10] - i5), 0); sum += d * d;
++            return sum;
++        }
++
++        private int searchFlatNodeInt(int rootIdx, int i0, int i1, int i2, int i3, int i4, int i5, int bestNode, SearchState st) {
++            final int[] bounds = this.flatBoundsInt;
++            final long[] offSq = this.flatOffsetSq;
++            final int[] childStart = this.flatChildStart;
++            final int[] childEnd = this.flatChildEnd;
++            int start = childStart[rootIdx];
++            if (start < 0) {
++                return rootIdx;
++            }
++            long bestDist = st.bestDist;
++            final int[] stackStart = st.stackStart;
++            final int[] stackEnd = st.stackEnd;
++            int sp = 0;
++            int cur = start;
++            int end = childEnd[rootIdx];
++
++            while (true) {
++                while (cur < end) {
++                    int c = cur++;
++                    long sum = offSq[c];
++                    if (sum >= bestDist) continue;
++                    int b = c * 12;
++                    int d = Math.max(Math.max(i4 - bounds[b + 1], bounds[b] - i4), 0);
++                    sum += (long) d * d;
++                    if (sum >= bestDist) continue;
++                    d = Math.max(Math.max(i0 - bounds[b + 3], bounds[b + 2] - i0), 0);
++                    sum += (long) d * d;
++                    if (sum >= bestDist) continue;
++                    d = Math.max(Math.max(i1 - bounds[b + 5], bounds[b + 4] - i1), 0);
++                    sum += (long) d * d;
++                    if (sum >= bestDist) continue;
++                    d = Math.max(Math.max(i2 - bounds[b + 7], bounds[b + 6] - i2), 0);
++                    sum += (long) d * d;
++                    if (sum >= bestDist) continue;
++                    d = Math.max(Math.max(i3 - bounds[b + 9], bounds[b + 8] - i3), 0);
++                    sum += (long) d * d;
++                    if (sum >= bestDist) continue;
++                    d = Math.max(Math.max(i5 - bounds[b + 11], bounds[b + 10] - i5), 0);
++                    sum += (long) d * d;
++                    if (sum >= bestDist) continue;
++
++                    int cs = childStart[c];
++                    if (cs < 0) {
++                        bestDist = sum;
++                        bestNode = c;
++                    } else {
++                        if (cur < end) {
++                            stackStart[sp] = cur;
++                            stackEnd[sp] = end;
++                            ++sp;
++                        }
++                        cur = cs;
++                        end = childEnd[c];
++                    }
++                }
++                if (sp == 0) {
++                    break;
++                }
++                --sp;
++                cur = stackStart[sp];
++                end = stackEnd[sp];
++            }
++            st.bestDist = bestDist;
++            return bestNode;
++        }
++
++        private static long nodeDistFullIntAsLong(int[] bounds, long[] offsetSq, int idx, long t0, long t1, long t2, long t3, long t4, long t5) {
++            int b = idx * 12;
++            long d;
++            long sum = offsetSq[idx];
++            d = Math.max(Math.max(t4 - bounds[b + 1], bounds[b] - t4), 0L); sum += d * d;
++            d = Math.max(Math.max(t0 - bounds[b + 3], bounds[b + 2] - t0), 0L); sum += d * d;
++            d = Math.max(Math.max(t1 - bounds[b + 5], bounds[b + 4] - t1), 0L); sum += d * d;
++            d = Math.max(Math.max(t2 - bounds[b + 7], bounds[b + 6] - t2), 0L); sum += d * d;
++            d = Math.max(Math.max(t3 - bounds[b + 9], bounds[b + 8] - t3), 0L); sum += d * d;
++            d = Math.max(Math.max(t5 - bounds[b + 11], bounds[b + 10] - t5), 0L); sum += d * d;
++            return sum;
++        }
++
++        private int searchFlatNodeIntAsLong(int nodeIdx, long t0, long t1, long t2, long t3, long t4, long t5, int bestNode, SearchState st) {
++            int start = this.flatChildStart[nodeIdx];
++            if (start < 0) {
++                return nodeIdx;
++            }
++            final int end = this.flatChildEnd[nodeIdx];
++            final int[] bounds = this.flatBoundsInt;
++            final long[] offSq = this.flatOffsetSq;
++            final int[] childStart = this.flatChildStart;
++            long bestDist = st.bestDist;
++
++            for (int c = start; c < end; ++c) {
++                int b = c * 12;
++                long sum = offSq[c];
++                if (sum >= bestDist) continue;
++                long d = Math.max(Math.max(t4 - bounds[b + 1], bounds[b] - t4), 0L);
++                sum += d * d;
++                if (sum >= bestDist) continue;
++                d = Math.max(Math.max(t0 - bounds[b + 3], bounds[b + 2] - t0), 0L);
++                sum += d * d;
++                if (sum >= bestDist) continue;
++                d = Math.max(Math.max(t1 - bounds[b + 5], bounds[b + 4] - t1), 0L);
++                sum += d * d;
++                if (sum >= bestDist) continue;
++                d = Math.max(Math.max(t2 - bounds[b + 7], bounds[b + 6] - t2), 0L);
++                sum += d * d;
++                if (sum >= bestDist) continue;
++                d = Math.max(Math.max(t3 - bounds[b + 9], bounds[b + 8] - t3), 0L);
++                sum += d * d;
++                if (sum >= bestDist) continue;
++                d = Math.max(Math.max(t5 - bounds[b + 11], bounds[b + 10] - t5), 0L);
++                sum += d * d;
++                if (sum >= bestDist) continue;
++
++                if (childStart[c] < 0) {
++                    bestDist = sum;
++                    st.bestDist = sum;
++                    bestNode = c;
++                } else {
++                    bestNode = this.searchFlatNodeIntAsLong(c, t0, t1, t2, t3, t4, t5, bestNode, st);
++                    bestDist = st.bestDist;
++                }
++            }
++            return bestNode;
++        }
++
++        private static long nodeDistFull(long[] bounds, long[] offsetSq, int idx, long t0, long t1, long t2, long t3, long t4, long t5) {
++            int b = idx * 12;
++            long d;
++            long sum = offsetSq[idx];
++            d = Math.max(Math.max(t4 - bounds[b + 9], bounds[b + 8] - t4), 0L); sum += d * d;
++            d = Math.max(Math.max(t0 - bounds[b + 1], bounds[b] - t0), 0L); sum += d * d;
++            d = Math.max(Math.max(t1 - bounds[b + 3], bounds[b + 2] - t1), 0L); sum += d * d;
++            d = Math.max(Math.max(t2 - bounds[b + 5], bounds[b + 4] - t2), 0L); sum += d * d;
++            d = Math.max(Math.max(t3 - bounds[b + 7], bounds[b + 6] - t3), 0L); sum += d * d;
++            d = Math.max(Math.max(t5 - bounds[b + 11], bounds[b + 10] - t5), 0L); sum += d * d;
++            return sum;
++        }
++
++        private int searchFlatNode(int nodeIdx, long t0, long t1, long t2, long t3, long t4, long t5, int bestNode, SearchState st) {
++            int start = this.flatChildStart[nodeIdx];
++            if (start < 0) {
++                return nodeIdx;
++            }
++            final int end = this.flatChildEnd[nodeIdx];
++            final long[] bounds = this.flatBounds;
++            final long[] offSq = this.flatOffsetSq;
++            final int[] childStart = this.flatChildStart;
++            long bestDist = st.bestDist;
++
++            for (int c = start; c < end; ++c) {
++                int b = c * 12;
++                long sum = offSq[c];
++                if (sum >= bestDist) continue;
++                // PillowMC: branchless cmov distance + depth (t4) checked FIRST for 3D biome pruning
++                long d = Math.max(Math.max(t4 - bounds[b + 9], bounds[b + 8] - t4), 0L);
++                sum += d * d;
++                if (sum >= bestDist) continue;
++                d = Math.max(Math.max(t0 - bounds[b + 1], bounds[b] - t0), 0L);
++                sum += d * d;
++                if (sum >= bestDist) continue;
++                d = Math.max(Math.max(t1 - bounds[b + 3], bounds[b + 2] - t1), 0L);
++                sum += d * d;
++                if (sum >= bestDist) continue;
++                d = Math.max(Math.max(t2 - bounds[b + 5], bounds[b + 4] - t2), 0L);
++                sum += d * d;
++                if (sum >= bestDist) continue;
++                d = Math.max(Math.max(t3 - bounds[b + 7], bounds[b + 6] - t3), 0L);
++                sum += d * d;
++                if (sum >= bestDist) continue;
++                d = Math.max(Math.max(t5 - bounds[b + 11], bounds[b + 10] - t5), 0L);
++                sum += d * d;
++                if (sum >= bestDist) continue;
++
++                if (childStart[c] < 0) {
++                    bestDist = sum;
++                    st.bestDist = sum;
++                    bestNode = c;
++                } else {
++                    bestNode = this.searchFlatNode(c, t0, t1, t2, t3, t4, t5, bestNode, st);
++                    bestDist = st.bestDist;
++                }
++            }
++            return bestNode;
+         }
+ 
+         public static <T> Climate.RTree<T> create(List<Pair<Climate.ParameterPoint, T>> values) {
+@@ -72,11 +862,15 @@ public class Climate {
+                 if (j != 7) {
+                     throw new IllegalStateException("Expecting parameter space to be 7, got " + j);
+                 } else {
+-                    List<Climate.RTree.Leaf<T>> list1 = (List) values.stream().map((pair) -> {
+-                        return new Climate.RTree.Leaf((Climate.ParameterPoint) pair.getFirst(), pair.getSecond());
+-                    }).collect(Collectors.toCollection(ArrayList::new));
+-
+-                    return new Climate.RTree<T>(build(j, list1, childrenPerNode));
++                    // PillowMC start - construct flat Leaf array directly without intermediate Stream/ImmutableList allocations
++                    int n = values.size();
++                    Climate.RTree.Node<T>[] leaves = new Climate.RTree.Node[n];
++                    int leafIdx = 0;
++                    for (Pair<Climate.ParameterPoint, T> pair : values) {
++                        leaves[leafIdx++] = new Climate.RTree.Leaf<T>(pair.getFirst(), pair.getSecond());
++                    }
++                    return new Climate.RTree<T>(buildArray(j, leaves, childrenPerNode));
++                    // PillowMC end
+                 }
+             }
+         }
+@@ -84,57 +878,250 @@ public class Climate {
+         private static <T> Climate.RTree.Node<T> build(int dimensions, List<? extends Climate.RTree.Node<T>> children, int childrenPerNode) {
+             if (children.isEmpty()) {
+                 throw new IllegalStateException("Need at least one child to build a node");
+-            } else if (children.size() == 1) {
+-                return (Climate.RTree.Node) children.get(0);
+-            } else if (children.size() <= childrenPerNode) {
+-                children.sort(Comparator.comparingLong((climate_rtree_node) -> {
+-                    long k = 0L;
+-
+-                    for (int l = 0; l < dimensions; ++l) {
+-                        Climate.Parameter climate_parameter = climate_rtree_node.parameterSpace[l];
++            }
++            Climate.RTree.Node<T>[] array = (Climate.RTree.Node<T>[]) children.toArray(new Climate.RTree.Node[0]);
++            return buildArray(dimensions, array, childrenPerNode);
++        }
+ 
+-                        k += Math.abs((climate_parameter.min() + climate_parameter.max()) / 2L);
++        // PillowMC start - zero-waste primitive R-tree construction with bit-for-bit Vanilla parity
++        private static <T> Climate.RTree.Node<T> buildArray(int dimensions, Climate.RTree.Node<T>[] nodes, int childrenPerNode) {
++            int n = nodes.length;
++            if (n == 0) {
++                throw new IllegalStateException("Need at least one child to build a node");
++            }
++            if (n == 1) {
++                return nodes[0];
++            }
++            if (n <= childrenPerNode) {
++                long[] keys = new long[n];
++                int[] order = new int[n];
++                int[] tmp = new int[n];
++                for (int i = 0; i < n; ++i) {
++                    Climate.Parameter[] ps = nodes[i].parameterSpace;
++                    long sum = 0L;
++                    for (int d = 0; d < dimensions; ++d) {
++                        sum += Math.abs((ps[d].min() + ps[d].max()) / 2L);
+                     }
++                    keys[i] = sum;
++                    order[i] = i;
++                }
++                stableMergeSortByLongKey(order, tmp, 0, n, keys);
++                Climate.RTree.Node<T>[] sorted = new Climate.RTree.Node[n];
++                for (int i = 0; i < n; ++i) {
++                    sorted[i] = nodes[order[i]];
++                }
++                return new Climate.RTree.SubTree<T>(sorted);
++            }
+ 
+-                    return k;
+-                }));
+-                return new Climate.RTree.SubTree<T>(children);
+-            } else {
+-                long k = Long.MAX_VALUE;
+-                int l = -1;
+-                List<Climate.RTree.SubTree<T>> list1 = null;
+-
+-                for (int i1 = 0; i1 < dimensions; ++i1) {
+-                    sort(children, dimensions, i1, false);
+-                    List<Climate.RTree.SubTree<T>> list2 = bucketize(children, childrenPerNode);
+-                    long j1 = 0L;
++            long[] mins = new long[n * dimensions];
++            long[] maxs = new long[n * dimensions];
++            long[] mids = new long[n * dimensions];
++            int[] order = new int[n];
++            int[] tmp = new int[n];
++            int[] bestOrder = new int[n];
++            for (int i = 0; i < n; ++i) {
++                Climate.Parameter[] ps = nodes[i].parameterSpace;
++                int base = i * dimensions;
++                for (int d = 0; d < dimensions; ++d) {
++                    long lo = ps[d].min();
++                    long hi = ps[d].max();
++                    mins[base + d] = lo;
++                    maxs[base + d] = hi;
++                    mids[base + d] = (lo + hi) / 2L;
++                }
++                order[i] = i;
++            }
+ 
+-                    for (Climate.RTree.SubTree<T> climate_rtree_subtree : list2) {
+-                        j1 += cost(climate_rtree_subtree.parameterSpace);
++            int rawBucketSize = (int) Math.pow((double) childrenPerNode, Math.floor(Math.log((double) n - 0.01D) / Math.log((double) childrenPerNode)));
++            int step = Math.max(1, rawBucketSize);
++            long bestCost = Long.MAX_VALUE;
++            int bestDim = -1;
++            boolean hasBest = false;
++
++            for (int dim = 0; dim < dimensions; ++dim) {
++                stableMergeSortOrder(order, tmp, 0, n, mids, dimensions, dim);
++                long totalCost = 0L;
++                for (int start = 0; start < n; start += step) {
++                    int end = Math.min(start + step, n);
++                    int firstBase = order[start] * dimensions;
++                    for (int d = 0; d < dimensions; ++d) {
++                        long bMin = mins[firstBase + d];
++                        long bMax = maxs[firstBase + d];
++                        for (int p = start + 1; p < end; ++p) {
++                            int pBase = order[p] * dimensions;
++                            long lo = mins[pBase + d];
++                            long hi = maxs[pBase + d];
++                            if (lo < bMin) bMin = lo;
++                            if (hi > bMax) bMax = hi;
++                        }
++                        totalCost += Math.abs(bMax - bMin);
+                     }
++                }
++                if (bestCost > totalCost) {
++                    bestCost = totalCost;
++                    bestDim = dim;
++                    System.arraycopy(order, 0, bestOrder, 0, n);
++                    hasBest = true;
++                }
++            }
++
++            if (!hasBest) {
++                throw new NullPointerException("No winning RTree split dimension");
++            }
+ 
+-                    if (k > j1) {
+-                        k = j1;
+-                        l = i1;
+-                        list1 = list2;
++            int bucketCount = (n + step - 1) / step;
++            List<Climate.RTree.SubTree<T>> subTrees = new ArrayList<>(bucketCount);
++            for (int start = 0; start < n; start += step) {
++                int end = Math.min(start + step, n);
++                int len = end - start;
++                Climate.RTree.Node<T>[] bucketChildren = new Climate.RTree.Node[len];
++                Climate.Parameter[] bucketSpace = new Climate.Parameter[dimensions];
++                int firstBase = bestOrder[start] * dimensions;
++                for (int p = 0; p < len; ++p) {
++                    bucketChildren[p] = nodes[bestOrder[start + p]];
++                }
++                for (int d = 0; d < dimensions; ++d) {
++                    long bMin = mins[firstBase + d];
++                    long bMax = maxs[firstBase + d];
++                    for (int p = start + 1; p < end; ++p) {
++                        int pBase = bestOrder[p] * dimensions;
++                        long lo = mins[pBase + d];
++                        long hi = maxs[pBase + d];
++                        if (lo < bMin) bMin = lo;
++                        if (hi > bMax) bMax = hi;
+                     }
++                    bucketSpace[d] = new Climate.Parameter(bMin, bMax);
+                 }
++                subTrees.add(new Climate.RTree.SubTree<T>(bucketSpace, bucketChildren));
++            }
+ 
+-                sort(list1, dimensions, l, true);
+-                return new Climate.RTree.SubTree<T>((List) list1.stream().map((climate_rtree_subtree1) -> {
+-                    return build(dimensions, Arrays.asList(climate_rtree_subtree1.children), childrenPerNode);
+-                }).collect(Collectors.toList()));
++            sort(subTrees, dimensions, bestDim, true);
++            // Release scratch arrays before recursing so interpreted/C1 boot frames cannot pin them live.
++            mins = null;
++            maxs = null;
++            mids = null;
++            order = null;
++            tmp = null;
++            bestOrder = null;
++            Climate.RTree.Node<T>[] builtChildren = new Climate.RTree.Node[subTrees.size()];
++            for (int idx = 0, sz = subTrees.size(); idx < sz; ++idx) {
++                builtChildren[idx] = buildArray(dimensions, subTrees.get(idx).children, childrenPerNode);
+             }
++            return new Climate.RTree.SubTree<T>(builtChildren);
+         }
+ 
+-        private static <T> void sort(List<? extends Climate.RTree.Node<T>> children, int dimensions, int dimension, boolean absolute) {
+-            Comparator<Climate.RTree.Node<T>> comparator = comparator(dimension, absolute);
++        private static void stableMergeSortByLongKey(int[] order, int[] tmp, int lo, int hi, long[] keys) {
++            int len = hi - lo;
++            if (len <= 1) {
++                return;
++            }
++            if (len <= 24) {
++                for (int i = lo + 1; i < hi; ++i) {
++                    int idx = order[i];
++                    long key = keys[idx];
++                    int j = i - 1;
++                    while (j >= lo && Long.compare(keys[order[j]], key) > 0) {
++                        order[j + 1] = order[j];
++                        --j;
++                    }
++                    order[j + 1] = idx;
++                }
++                return;
++            }
++            int mid = (lo + hi) >>> 1;
++            stableMergeSortByLongKey(order, tmp, lo, mid, keys);
++            stableMergeSortByLongKey(order, tmp, mid, hi, keys);
++            if (Long.compare(keys[order[mid - 1]], keys[order[mid]]) <= 0) {
++                return;
++            }
++            int i = lo, j = mid, k = lo;
++            while (i < mid && j < hi) {
++                if (Long.compare(keys[order[i]], keys[order[j]]) <= 0) {
++                    tmp[k++] = order[i++];
++                } else {
++                    tmp[k++] = order[j++];
++                }
++            }
++            while (i < mid) tmp[k++] = order[i++];
++            while (j < hi) tmp[k++] = order[j++];
++            System.arraycopy(tmp, lo, order, lo, len);
++        }
++
++        private static void stableMergeSortOrder(int[] order, int[] tmp, int lo, int hi, long[] mids, int dimensions, int startDim) {
++            int len = hi - lo;
++            if (len <= 1) {
++                return;
++            }
++            if (len <= 24) {
++                for (int i = lo + 1; i < hi; ++i) {
++                    int idx = order[i];
++                    int j = i - 1;
++                    while (j >= lo && compareNodeMidpoints(order[j], idx, mids, dimensions, startDim) > 0) {
++                        order[j + 1] = order[j];
++                        --j;
++                    }
++                    order[j + 1] = idx;
++                }
++                return;
++            }
++            int mid = (lo + hi) >>> 1;
++            stableMergeSortOrder(order, tmp, lo, mid, mids, dimensions, startDim);
++            stableMergeSortOrder(order, tmp, mid, hi, mids, dimensions, startDim);
++            if (compareNodeMidpoints(order[mid - 1], order[mid], mids, dimensions, startDim) <= 0) {
++                return;
++            }
++            int i = lo, j = mid, k = lo;
++            while (i < mid && j < hi) {
++                if (compareNodeMidpoints(order[i], order[j], mids, dimensions, startDim) <= 0) {
++                    tmp[k++] = order[i++];
++                } else {
++                    tmp[k++] = order[j++];
++                }
++            }
++            while (i < mid) tmp[k++] = order[i++];
++            while (j < hi) tmp[k++] = order[j++];
++            System.arraycopy(tmp, lo, order, lo, len);
++        }
+ 
+-            for (int k = 1; k < dimensions; ++k) {
+-                comparator = comparator.thenComparing(comparator((dimension + k) % dimensions, absolute));
++        private static int compareNodeMidpoints(int a, int b, long[] mids, int dimensions, int startDim) {
++            int baseA = a * dimensions;
++            int baseB = b * dimensions;
++            for (int k = 0; k < dimensions; ++k) {
++                int d = startDim + k;
++                if (d >= dimensions) {
++                    d -= dimensions;
++                }
++                int cmp = Long.compare(mids[baseA + d], mids[baseB + d]);
++                if (cmp != 0) {
++                    return cmp;
++                }
+             }
++            return 0;
++        }
++        // PillowMC end
+ 
+-            children.sort(comparator);
++        private static <T> void sort(List<? extends Climate.RTree.Node<T>> children, int dimensions, int dimension, boolean absolute) {
++            children.sort((a, b) -> {
++                Climate.Parameter[] pa = a.parameterSpace;
++                Climate.Parameter[] pb = b.parameterSpace;
++                for (int k = 0; k < dimensions; ++k) {
++                    int d = dimension + k;
++                    if (d >= dimensions) {
++                        d -= dimensions;
++                    }
++                    long va = (pa[d].min() + pa[d].max()) / 2L;
++                    long vb = (pb[d].min() + pb[d].max()) / 2L;
++                    if (absolute) {
++                        va = Math.abs(va);
++                        vb = Math.abs(vb);
++                    }
++                    int cmp = Long.compare(va, vb);
++                    if (cmp != 0) {
++                        return cmp;
++                    }
++                }
++                return 0;
++            });
+         }
+ 
+         private static <T> Comparator<Climate.RTree.Node<T>> comparator(int dimension, boolean absolute) {
+@@ -176,32 +1163,136 @@ public class Climate {
+             return i;
+         }
+ 
+-        private static <T> List<Climate.Parameter> buildParameterSpace(List<? extends Climate.RTree.Node<T>> children) {
++        private static <T> Climate.Parameter[] buildParameterSpaceArray(Climate.RTree.Node<T>[] children) {
++            if (children.length == 0) {
++                throw new IllegalArgumentException("SubTree needs at least one child");
++            }
++            Climate.Parameter[] first = children[0].parameterSpace;
++            int dims = first.length;
++            if (dims == 7) {
++                long min0 = first[0].min(), max0 = first[0].max();
++                long min1 = first[1].min(), max1 = first[1].max();
++                long min2 = first[2].min(), max2 = first[2].max();
++                long min3 = first[3].min(), max3 = first[3].max();
++                long min4 = first[4].min(), max4 = first[4].max();
++                long min5 = first[5].min(), max5 = first[5].max();
++                long min6 = first[6].min(), max6 = first[6].max();
++                for (int i = 1; i < children.length; ++i) {
++                    Climate.Parameter[] ps = children[i].parameterSpace;
++                    long lo, hi;
++                    if ((lo = ps[0].min()) < min0) min0 = lo; if ((hi = ps[0].max()) > max0) max0 = hi;
++                    if ((lo = ps[1].min()) < min1) min1 = lo; if ((hi = ps[1].max()) > max1) max1 = hi;
++                    if ((lo = ps[2].min()) < min2) min2 = lo; if ((hi = ps[2].max()) > max2) max2 = hi;
++                    if ((lo = ps[3].min()) < min3) min3 = lo; if ((hi = ps[3].max()) > max3) max3 = hi;
++                    if ((lo = ps[4].min()) < min4) min4 = lo; if ((hi = ps[4].max()) > max4) max4 = hi;
++                    if ((lo = ps[5].min()) < min5) min5 = lo; if ((hi = ps[5].max()) > max5) max5 = hi;
++                    if ((lo = ps[6].min()) < min6) min6 = lo; if ((hi = ps[6].max()) > max6) max6 = hi;
++                }
++                return new Climate.Parameter[]{
++                    new Climate.Parameter(min0, max0),
++                    new Climate.Parameter(min1, max1),
++                    new Climate.Parameter(min2, max2),
++                    new Climate.Parameter(min3, max3),
++                    new Climate.Parameter(min4, max4),
++                    new Climate.Parameter(min5, max5),
++                    new Climate.Parameter(min6, max6)
++                };
++            }
++            Climate.Parameter[] result = new Climate.Parameter[dims];
++            for (int d = 0; d < dims; ++d) {
++                long lo = first[d].min(), hi = first[d].max();
++                for (int i = 1; i < children.length; ++i) {
++                    Climate.Parameter p = children[i].parameterSpace[d];
++                    if (p.min() < lo) lo = p.min();
++                    if (p.max() > hi) hi = p.max();
++                }
++                result[d] = new Climate.Parameter(lo, hi);
++            }
++            return result;
++        }
++
++        private static <T> Climate.Parameter[] buildParameterSpaceArray(List<? extends Climate.RTree.Node<T>> children) {
+             if (children.isEmpty()) {
+                 throw new IllegalArgumentException("SubTree needs at least one child");
+-            } else {
+-                int i = 7;
+-                List<Climate.Parameter> list1 = new ArrayList();
++            }
++            Climate.Parameter[] first = children.get(0).parameterSpace;
++            long min0 = first[0].min(), max0 = first[0].max();
++            long min1 = first[1].min(), max1 = first[1].max();
++            long min2 = first[2].min(), max2 = first[2].max();
++            long min3 = first[3].min(), max3 = first[3].max();
++            long min4 = first[4].min(), max4 = first[4].max();
++            long min5 = first[5].min(), max5 = first[5].max();
++            long min6 = first[6].min(), max6 = first[6].max();
++            for (int i = 1, n = children.size(); i < n; ++i) {
++                Climate.Parameter[] ps = children.get(i).parameterSpace;
++                long lo, hi;
++                if ((lo = ps[0].min()) < min0) min0 = lo; if ((hi = ps[0].max()) > max0) max0 = hi;
++                if ((lo = ps[1].min()) < min1) min1 = lo; if ((hi = ps[1].max()) > max1) max1 = hi;
++                if ((lo = ps[2].min()) < min2) min2 = lo; if ((hi = ps[2].max()) > max2) max2 = hi;
++                if ((lo = ps[3].min()) < min3) min3 = lo; if ((hi = ps[3].max()) > max3) max3 = hi;
++                if ((lo = ps[4].min()) < min4) min4 = lo; if ((hi = ps[4].max()) > max4) max4 = hi;
++                if ((lo = ps[5].min()) < min5) min5 = lo; if ((hi = ps[5].max()) > max5) max5 = hi;
++                if ((lo = ps[6].min()) < min6) min6 = lo; if ((hi = ps[6].max()) > max6) max6 = hi;
++            }
++            return new Climate.Parameter[]{
++                new Climate.Parameter(min0, max0),
++                new Climate.Parameter(min1, max1),
++                new Climate.Parameter(min2, max2),
++                new Climate.Parameter(min3, max3),
++                new Climate.Parameter(min4, max4),
++                new Climate.Parameter(min5, max5),
++                new Climate.Parameter(min6, max6)
++            };
++        }
+ 
+-                for (int j = 0; j < 7; ++j) {
+-                    list1.add((Object) null);
+-                }
++        private static <T> List<Climate.Parameter> buildParameterSpace(List<? extends Climate.RTree.Node<T>> children) {
++            return Arrays.asList(buildParameterSpaceArray(children));
++        }
+ 
+-                for (Climate.RTree.Node<T> climate_rtree_node : children) {
+-                    for (int k = 0; k < 7; ++k) {
+-                        list1.set(k, climate_rtree_node.parameterSpace[k].span((Climate.Parameter) list1.get(k)));
++        private Climate.RTree.Node<T> getOrBuildRoot(List<Pair<Climate.ParameterPoint, T>> values) {
++            Climate.RTree.Node<T> r = this.root;
++            if (r == null) {
++                synchronized (this) {
++                    r = this.root;
++                    if (r == null) {
++                        List<Climate.RTree.Leaf<T>> leaves = new ArrayList<>(values.size());
++                        for (Pair<Climate.ParameterPoint, T> pair : values) {
++                            leaves.add(new Climate.RTree.Leaf<T>(pair.getFirst(), pair.getSecond()));
++                        }
++                        r = build(7, leaves, CHILDREN_PER_NODE);
++                        this.root = r;
+                     }
+                 }
+-
+-                return list1;
+             }
++            return r;
+         }
+ 
+         public T search(Climate.TargetPoint target, Climate.DistanceMetric<T> distanceMetric) {
++            return this.search(target, distanceMetric, null);
++        }
++
++        T search(Climate.TargetPoint target, Climate.DistanceMetric<T> distanceMetric, @Nullable List<Pair<Climate.ParameterPoint, T>> values) {
++            Climate.RTree.Node<T> r = this.root;
++            if (r == null) {
++                if (values != null) {
++                    r = this.getOrBuildRoot(values);
++                } else {
++                    return this.searchFast(target.temperature(), target.humidity(), target.continentalness(), target.erosion(), target.depth(), target.weirdness());
++                }
++            }
++            ThreadLocal<Climate.RTree.@Nullable Leaf<T>> lr = this.lastResult;
++            if (lr == null) {
++                synchronized (this) {
++                    lr = this.lastResult;
++                    if (lr == null) {
++                        this.lastResult = lr = new ThreadLocal<>();
++                    }
++                }
++            }
+             long[] along = target.toParameterArray();
+-            Climate.RTree.Leaf<T> climate_rtree_leaf = this.root.search(along, (Climate.RTree.Leaf) this.lastResult.get(), distanceMetric);
++            Climate.RTree.Leaf<T> climate_rtree_leaf = r.search(along, lr.get(), distanceMetric);
+ 
+-            this.lastResult.set(climate_rtree_leaf);
++            lr.set(climate_rtree_leaf);
+             return climate_rtree_leaf.value;
+         }
+ 
+@@ -214,6 +1305,10 @@ public class Climate {
+                 this.parameterSpace = (Climate.Parameter[]) parameterSpace.toArray(new Climate.Parameter[0]);
+             }
+ 
++            protected Node(Climate.Parameter[] parameterSpace) {
++                this.parameterSpace = parameterSpace;
++            }
++
+             protected abstract Climate.RTree.Leaf<T> search(long[] target, Climate.RTree.@Nullable Leaf<T> candidate, Climate.DistanceMetric<T> distanceMetric);
+ 
+             protected long distance(long[] target) {
+@@ -236,7 +1331,15 @@ public class Climate {
+             private final T value;
+ 
+             private Leaf(Climate.ParameterPoint parameterPoint, T value) {
+-                super(parameterPoint.parameterSpace());
++                super(new Climate.Parameter[]{
++                    parameterPoint.temperature(),
++                    parameterPoint.humidity(),
++                    parameterPoint.continentalness(),
++                    parameterPoint.erosion(),
++                    parameterPoint.depth(),
++                    parameterPoint.weirdness(),
++                    new Climate.Parameter(parameterPoint.offset(), parameterPoint.offset())
++                });
+                 this.value = value;
+             }
+ 
+@@ -251,9 +1354,22 @@ public class Climate {
+             private final Climate.RTree.Node<T>[] children;
+ 
+             public SubTree(List<? extends Climate.RTree.Node<T>> children) {
+-                this(Climate.RTree.buildParameterSpace(children), children);
++                super(Climate.RTree.buildParameterSpaceArray(children));
++                this.children = (Climate.RTree.Node[]) children.toArray(new Climate.RTree.Node[0]);
++            }
++
++            // PillowMC start - direct array SubTree constructors to avoid redundant List copies
++            private SubTree(Climate.RTree.Node<T>[] children) {
++                super(Climate.RTree.buildParameterSpaceArray(children));
++                this.children = children;
+             }
+ 
++            private SubTree(Climate.Parameter[] parameterSpace, Climate.RTree.Node<T>[] children) {
++                super(parameterSpace);
++                this.children = children;
++            }
++            // PillowMC end
++
+             public SubTree(List<Climate.Parameter> parameterSpace, List<? extends Climate.RTree.Node<T>> children) {
+                 super(parameterSpace);
+                 this.children = (Climate.RTree.Node[]) children.toArray(new Climate.RTree.Node[0]);
+@@ -289,7 +1405,7 @@ public class Climate {
+         private final Climate.RTree<T> index;
+ 
+         public static <T> Codec<Climate.ParameterList<T>> codec(MapCodec<T> valueCodec) {
+-            return ExtraCodecs.nonEmptyList(RecordCodecBuilder.create((instance) -> {
++            return ExtraCodecs.nonEmptyList(RecordCodecBuilder.<Pair<Climate.ParameterPoint, T>>create((instance) -> {
+                 return instance.group(Climate.ParameterPoint.CODEC.fieldOf("parameters").forGetter(Pair::getFirst), valueCodec.forGetter(Pair::getSecond)).apply(instance, Pair::of);
+             }).listOf()).validate(Climate.ParameterList::validate).xmap(Climate.ParameterList::new, Climate.ParameterList::values);
+         }
+@@ -306,8 +1422,10 @@ public class Climate {
+                     T t1 = (T) pair1.getSecond();
+ 
+                     if (!t0.equals(t1) && climate_parameterpoint.offset() == climate_parameterpoint1.offset() && allNoiseParametersOverlap(climate_parameterpoint, climate_parameterpoint1)) {
++                        int fi = i;
++                        int fj = j;
+                         return DataResult.error(() -> {
+-                            return "Entries " + i + " and " + j + " overlap in all noise parameters";
++                            return "Entries " + fi + " and " + fj + " overlap in all noise parameters";
+                         });
+                     }
+                 }
+@@ -367,11 +1485,94 @@ public class Climate {
+         }
+ 
+         public T findValueIndex(Climate.TargetPoint target) {
+-            return (T) this.findValueIndex(target, Climate.RTree.Node::distance);
++            return this.index.searchFast(target.temperature(), target.humidity(), target.continentalness(), target.erosion(), target.depth(), target.weirdness());
++        }
++
++        public T findValueRaw(long temperature, long humidity, long continentalness, long erosion, long depth, long weirdness) {
++            return this.index.searchFast(temperature, humidity, continentalness, erosion, depth, weirdness);
++        }
++
++        public T findValueRawWithHint(long temperature, long humidity, long continentalness, long erosion, long depth, long weirdness, int[] lastLeafHint) {
++            return this.index.searchFastWithHint(temperature, humidity, continentalness, erosion, depth, weirdness, lastLeafHint);
++        }
++
++        public long getGlobalMinDepth() {
++            return this.index.getGlobalMinDepth();
++        }
++
++        public long getGlobalMaxDepth() {
++            return this.index.getGlobalMaxDepth();
++        }
++
++        public boolean isLeafAtGlobalMinDepth(int nodeIdx) {
++            return this.index.isLeafAtGlobalMinDepth(nodeIdx);
++        }
++
++        public boolean hasColumnDepthGroups() {
++            return this.index.hasColumnDepthGroups();
++        }
++
++        public int depthGroupExceptionCount() {
++            return this.index.depthGroupExceptionCount();
++        }
++
++        public boolean prepareColumns5DNative(
++                long[] t0Arr, long[] t1Arr, long[] t2Arr, long[] t3Arr, long[] t5Arr, int colCount,
++                int[] g0Node, long[] g0D5, boolean[] g0Tied, byte[] g0TiedB,
++                int[] g1Node, long[] g1D5, boolean[] g1Tied, byte[] g1TiedB,
++                long[] excD5, int[] prevGroupHints) {
++            return this.index.prepareColumns5DNative(t0Arr, t1Arr, t2Arr, t3Arr, t5Arr, colCount,
++                    g0Node, g0D5, g0Tied, g0TiedB, g1Node, g1D5, g1Tied, g1TiedB, excD5, prevGroupHints);
++        }
++
++        public void prepareColumn5D(
++                int col, long t0, long t1, long t2, long t3, long t5,
++                int[] g0Node, long[] g0D5, boolean[] g0Tied,
++                int[] g1Node, long[] g1D5, boolean[] g1Tied,
++                long[] excD5, int[] prevGroupHints) {
++            this.index.prepareColumn5D(col, t0, t1, t2, t3, t5, g0Node, g0D5, g0Tied, g1Node, g1D5, g1Tied, excD5, prevGroupHints);
++        }
++
++        public @Nullable T lookupPreparedColumn(
++                int col, long t4,
++                int[] g0Node, long[] g0D5, boolean[] g0Tied,
++                int[] g1Node, long[] g1D5, boolean[] g1Tied,
++                long[] excD5, int[] sharedHint) {
++            return this.index.lookupPreparedColumn(col, t4, g0Node, g0D5, g0Tied, g1Node, g1D5, g1Tied, excD5, sharedHint);
++        }
++
++        public int resolveGrid264Native(
++                float[] b0, java.lang.foreign.MemorySegment b0Seg,
++                float[] b1, java.lang.foreign.MemorySegment b1Seg,
++                float[] b2, java.lang.foreign.MemorySegment b2Seg,
++                float[] b3, java.lang.foreign.MemorySegment b3Seg,
++                float[] b4, java.lang.foreign.MemorySegment b4Seg,
++                float[] b5, java.lang.foreign.MemorySegment b5Seg,
++                int colCount, int sizeY, boolean depth2D,
++                long[] t0Arr, java.lang.foreign.MemorySegment t0Seg,
++                long[] t1Arr, java.lang.foreign.MemorySegment t1Seg,
++                long[] t2Arr, java.lang.foreign.MemorySegment t2Seg,
++                long[] t3Arr, java.lang.foreign.MemorySegment t3Seg,
++                long[] t5Arr, java.lang.foreign.MemorySegment t5Seg,
++                int[] outNodeIdx, java.lang.foreign.MemorySegment outNodeIdxSeg,
++                int[] prevGroupHints, java.lang.foreign.MemorySegment prevGroupHintsSeg) {
++            return this.index.resolveGrid264Native(
++                    b0, b0Seg, b1, b1Seg, b2, b2Seg, b3, b3Seg, b4, b4Seg, b5, b5Seg,
++                    colCount, sizeY, depth2D,
++                    t0Arr, t0Seg, t1Arr, t1Seg, t2Arr, t2Seg, t3Arr, t3Seg, t5Arr, t5Seg,
++                    outNodeIdx, outNodeIdxSeg, prevGroupHints, prevGroupHintsSeg);
++        }
++
++        public T leafAtNode(int node) {
++            return this.index.leafAtNode(node);
++        }
++
++        public boolean isLeafAtGlobalMaxDepth(int nodeIdx) {
++            return this.index.isLeafAtGlobalMaxDepth(nodeIdx);
+         }
+ 
+         protected T findValueIndex(Climate.TargetPoint target, Climate.DistanceMetric<T> distanceMetric) {
+-            return this.index.search(target, distanceMetric);
++            return this.index.search(target, distanceMetric, this.values);
+         }
+     }
+ 

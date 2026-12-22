@@ -1,0 +1,35 @@
+diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/EntityStorage.java b/src/main/java/net/minecraft/world/level/chunk/storage/EntityStorage.java
+index eb372dc..5a39a30 100644
+--- a/src/main/java/net/minecraft/world/level/chunk/storage/EntityStorage.java
++++ b/src/main/java/net/minecraft/world/level/chunk/storage/EntityStorage.java
+@@ -49,10 +49,12 @@ public class EntityStorage implements EntityPersistentStorage<Entity> {
+         if (this.emptyChunks.contains(pos.pack())) {
+             return CompletableFuture.completedFuture(emptyChunk(pos));
+         } else {
+-            CompletableFuture<Optional<CompoundTag>> completablefuture = this.simpleRegionStorage.read(pos);
++            CompletableFuture<Optional<CompoundTag>> completablefuture = this.simpleRegionStorage.readOrSalvage(pos, (throwable) -> { // PillowMC - set unreadable records aside
++                EntityStorage.LOGGER.error("Failed to load entity chunk {}", pos, throwable);
++                this.level.getServer().reportChunkLoadFailure(throwable, this.simpleRegionStorage.storageInfo(), pos);
++            });
+ 
+-            this.reportLoadFailureIfPresent(completablefuture, pos);
+-            Function function = (optional) -> {
++            Function<Optional<CompoundTag>, ChunkEntities<Entity>> function = (optional) -> { // CraftBukkit - decompile error
+                 if (optional.isEmpty()) {
+                     this.emptyChunks.add(pos.pack());
+                     return emptyChunk(pos);
+@@ -133,14 +135,6 @@ public class EntityStorage implements EntityPersistentStorage<Entity> {
+         });
+     }
+ 
+-    private void reportLoadFailureIfPresent(CompletableFuture<?> operation, ChunkPos pos) {
+-        operation.exceptionally((throwable) -> {
+-            EntityStorage.LOGGER.error("Failed to load entity chunk {}", pos, throwable);
+-            this.level.getServer().reportChunkLoadFailure(throwable, this.simpleRegionStorage.storageInfo(), pos);
+-            return null;
+-        });
+-    }
+-
+     @Override
+     public void flush(boolean flushStorage) {
+         this.simpleRegionStorage.synchronize(flushStorage).join();

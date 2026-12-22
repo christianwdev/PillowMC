@@ -4,6 +4,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+# git writes UTF-8. Without this, a console using another code page corrupts non-ASCII characters in the patches.
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $repoRoot = (Resolve-Path "$PSScriptRoot\..").Path
 $registryPath = Join-Path $repoRoot "versions.json"
 if (-not (Test-Path $registryPath)) {

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { copyFileSync, cpSync, readdirSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
-import { activeVersion, bin, candidate, classes, classpath, dir, nativeArgs, read, regionDir, requireLine, run, scratch, server, stock } from './harness.mjs';
+import { activeVersion, bin, candidate, classes, classpath, dir, nativeArgs, read, regionDir, requireLine, run, SALVAGE_ERRORS, scratch, server, stock } from './harness.mjs';
 import { verifier, verify } from './unit.mjs';
 
 export async function installPlugin(cwd, name) {
@@ -141,7 +141,63 @@ async function reload(cwd) {
   assert.deepEqual(results[1], results[0], 'Reloaded chunks differ from stock');
 }
 
+// Damage one chunk, one entity and one POI record. The server must boot, save and stop, and keep the original bytes.
+async function damagedRecords(cwd) {
+  // Reads that fail while the server stops are not set aside, so wait for every expected copy first.
+  const boot = (commands, {copies = 0, ...options} = {}) => {
+    let started = false;
+    let stopping = false;
+    return server(cwd, {flat:true, ...options, line(text, send) {
+      copies -= text.match(/The original file was copied to /g)?.length ?? 0;
+      if (/Done \(/.test(text)) {
+        started = true;
+        for (const command of commands) send(command);
+      }
+      if (started && !stopping && copies <= 0) {
+        stopping = true;
+        send('save-all flush');
+        send('stop');
+      }
+    }});
+  };
+  await boot(['forceload add 160 160', 'forceload add 208 160',
+    'setblock 165 10 165 minecraft:diamond_block', 'summon minecraft:armor_stand 165 20 165 {NoGravity:1b}',
+    'setblock 213 10 165 minecraft:diamond_block', 'setblock 214 10 165 minecraft:lectern']);
+
+  const damaged = [];
+  const regions = regionDir(cwd);
+  for (const [kind, x, damage] of [
+    ['region', 10, (bytes, at) => bytes.writeUInt32BE(0x0fffff01, at)], // points far past the end of the file
+    ['entities', 10, (bytes, at) => bytes.fill(0x5a, (bytes.readUInt32BE(at) >>> 8) * 4096 + 5, (bytes.readUInt32BE(at) >>> 8) * 4096 + 200)],
+    ['poi', 13, (bytes, at) => bytes.fill(0x5a, (bytes.readUInt32BE(at) >>> 8) * 4096 + 5, (bytes.readUInt32BE(at) >>> 8) * 4096 + 200)]
+  ]) {
+    const path = join(regions, '..', kind, 'r.0.0.mca');
+    const bytes = readFileSync(path);
+    const at = 4 * (x + 10 * 32);
+    assert.notEqual(bytes.readUInt32BE(at), 0, 'No ' + kind + ' record to damage');
+    damage(bytes, at);
+    writeFileSync(path, bytes);
+    damaged.push([kind, bytes]);
+  }
+
+  const recovered = await boot(['execute if block 165 10 165 minecraft:diamond_block run say OLD_CHUNK_KEPT',
+    'execute if block 213 10 165 minecraft:diamond_block run say HEALTHY_CHUNK_KEPT',
+    'setblock 165 11 165 minecraft:emerald_block'], {copies:3, allowErrorPattern:SALVAGE_ERRORS});
+  assert.doesNotMatch(recovered, /OLD_CHUNK_KEPT|crash report/i);
+  requireLine(recovered, /HEALTHY_CHUNK_KEPT/);
+  for (const [kind, bytes] of damaged) {
+    const folder = join(regions, '..', kind);
+    const copies = readdirSync(folder).filter(name => name.includes('.corrupt-'));
+    assert.equal(copies.length, 1, kind + ' copies: ' + copies);
+    assert.ok(readFileSync(join(folder, copies[0])).equals(bytes), kind + ' copy differs from the damaged file');
+  }
+
+  const clean = await boot(['execute if block 165 11 165 minecraft:emerald_block run say REGENERATED_CHUNK_SAVED']);
+  requireLine(clean, /REGENERATED_CHUNK_SAVED/);
+}
+
 export function integration(add) {
+  add('server', 'DamagedRecords', damagedRecords);
   add('parity', 'Gameplay', async cwd => {
     const traces = [];
     for (const [side, jar] of [['stock',stock],['pillow',candidate]]) {

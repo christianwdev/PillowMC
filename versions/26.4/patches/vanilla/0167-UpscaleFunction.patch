@@ -1,0 +1,290 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/upscale/UpscaleFunction.java b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/upscale/UpscaleFunction.java
+index 59a3e9b..7db8ae3 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/upscale/UpscaleFunction.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/upscale/UpscaleFunction.java
+@@ -148,7 +148,7 @@ public record UpscaleFunction(DensityFunction input, UpscaleFunction.Axis x, Ups
+         }
+     }
+ 
+-    private static record Sampler(DensitySampler input, Upscaler valueUpscaler, UpscaleFunction.Axis x, UpscaleFunction.Axis y, UpscaleFunction.Axis z, Upscaler.Cache upscalerCache) implements DensitySampler {
++    public static record Sampler(DensitySampler input, Upscaler valueUpscaler, UpscaleFunction.Axis x, UpscaleFunction.Axis y, UpscaleFunction.Axis z, Upscaler.Cache upscalerCache) implements DensitySampler {
+ 
+         @Override
+         public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
+@@ -185,11 +185,208 @@ public record UpscaleFunction(DensityFunction input, UpscaleFunction.Axis x, Ups
+ 
+         }
+ 
++        // PillowMC start - exact sky-pruning upper bound for convex (linear/nearest) upscalers + coarse range check + cache reuse
++        private static boolean isConvexMode(UpscaleFunction.Mode m) {
++            return m == UpscaleFunction.Mode.INTERPOLATE_LINEAR || m == UpscaleFunction.Mode.NEAREST_NEIGHBOR;
++        }
++
++        @Override
++        public int checkRangeCoarse(SamplerContext context, DensityVolume volume, float minInc, float maxExc) {
++            if (volume.stepBlockX() != 1 || volume.stepBlockY() != 1 || volume.stepBlockZ() != 1
++                    || volume.size() < 1024
++                    || !isConvexMode(this.x.mode) || !isConvexMode(this.y.mode) || !isConvexMode(this.z.mode)
++                    || Float.isNaN(minInc) || Float.isNaN(maxExc)) {
++                return 0;
++            }
++            Upscaler.AxisPlan px = this.x.planUpsample(volume.minBlockX(), volume.sizeX(), 1);
++            Upscaler.AxisPlan py = this.y.planUpsample(volume.minBlockY(), volume.sizeY(), 1);
++            Upscaler.AxisPlan pz = this.z.planUpsample(volume.minBlockZ(), volume.sizeZ(), 1);
++            if (px == null || py == null || pz == null) {
++                return 0;
++            }
++            if (px.exactlyAligned() && py.exactlyAligned() && pz.exactlyAligned()) {
++                return this.input.checkRangeCoarse(context, volume, minInc, maxExc);
++            }
++            DensityVolume cellVol = new DensityVolume(
++                    px.cellSampleCount(), py.cellSampleCount(), pz.cellSampleCount(),
++                    px.cellSampleMinBlock(), py.cellSampleMinBlock(), pz.cellSampleMinBlock(),
++                    px.cellSampleStep(), py.cellSampleStep(), pz.cellSampleStep());
++            DensityBuffer cached = context.getOrSampleCoarseBuffer(this.input, cellVol);
++            if (cached == null) {
++                return 0;
++            }
++            final float[] cells = cached.rawValues();
++            final int len = cellVol.size();
++            float minV = Float.POSITIVE_INFINITY;
++            float maxV = Float.NEGATIVE_INFINITY;
++            for (int idx = 0; idx < len; ++idx) {
++                float v = cells[idx];
++                if (!Float.isFinite(v)) {
++                    return 0;
++                }
++                if (v < minV) minV = v;
++                if (v > maxV) maxV = v;
++            }
++            boolean anyLinear = (!px.exactlyAligned() && this.x.mode == UpscaleFunction.Mode.INTERPOLATE_LINEAR)
++                    || (!py.exactlyAligned() && this.y.mode == UpscaleFunction.Mode.INTERPOLATE_LINEAR)
++                    || (!pz.exactlyAligned() && this.z.mode == UpscaleFunction.Mode.INTERPOLATE_LINEAR);
++            if (!anyLinear) {
++                if (minV >= minInc && maxV < maxExc) return 1;
++                if (maxV < minInc || minV >= maxExc) return 2;
++                return 0;
++            }
++            float epsMin = Float.isFinite(minInc) ? Math.max(Math.abs(minInc) * 1.0E-4F, 1.0E-4F) : 0.0F;
++            float epsMax = Float.isFinite(maxExc) ? Math.max(Math.abs(maxExc) * 1.0E-4F, 1.0E-4F) : 0.0F;
++            boolean aboveMin = (minInc == Float.NEGATIVE_INFINITY) || (Float.isFinite(minInc) && minV >= minInc + epsMin);
++            boolean belowMax = (maxExc == Float.POSITIVE_INFINITY) || (Float.isFinite(maxExc) && maxV <= maxExc - epsMax);
++            if (aboveMin && belowMax) {
++                return 1;
++            }
++            if ((Float.isFinite(minInc) && maxV <= minInc - epsMin)
++                    || (Float.isFinite(maxExc) && minV >= maxExc + epsMax)) {
++                return 2;
++            }
++            return 0;
++        }
++
++        @Override
++        public int highestOutsideNegRangeY(SamplerContext context, DensityVolume volume, int minCheckY, float minBound) {
++            return this.highestOutsideNegRangeY(context, volume, minCheckY, minBound, 0.0F);
++        }
++
++        @Override
++        public int highestOutsideNegRangeY(SamplerContext context, DensityVolume volume, int minCheckY, float minBound, float maxBound) {
++            if (volume.stepBlockX() != 1 || volume.stepBlockY() != 1 || volume.stepBlockZ() != 1
++                    || !isConvexMode(this.x.mode) || !isConvexMode(this.y.mode) || !isConvexMode(this.z.mode)
++                    || Float.isNaN(minBound) || Float.isNaN(maxBound) || maxBound > 0.0F || minBound > maxBound) {
++                return volume.maxBlockY();
++            }
++            Upscaler.AxisPlan px = this.x.planUpsample(volume.minBlockX(), volume.sizeX(), 1);
++            Upscaler.AxisPlan py = this.y.planUpsample(volume.minBlockY(), volume.sizeY(), 1);
++            Upscaler.AxisPlan pz = this.z.planUpsample(volume.minBlockZ(), volume.sizeZ(), 1);
++            if (px == null || py == null || pz == null) {
++                return volume.maxBlockY();
++            }
++            if (px.exactlyAligned() && py.exactlyAligned() && pz.exactlyAligned()) {
++                return this.input.highestOutsideNegRangeY(context, volume, minCheckY, minBound, maxBound);
++            }
++            boolean anyLinear = (!px.exactlyAligned() && this.x.mode == UpscaleFunction.Mode.INTERPOLATE_LINEAR)
++                    || (!py.exactlyAligned() && this.y.mode == UpscaleFunction.Mode.INTERPOLATE_LINEAR)
++                    || (!pz.exactlyAligned() && this.z.mode == UpscaleFunction.Mode.INTERPOLATE_LINEAR);
++            float childMinBound = minBound;
++            float childMaxBound = maxBound;
++            if (anyLinear) {
++                // IEEE-754 linear interpolation (1-alpha)*a + alpha*b can round below finite minBound,
++                // 0.0F * -Infinity yields NaN, and PolymorphicUpscaler's f1 + ((f2 - f1) * invY) * iy
++                // can overshoot above 0.0F on subnormal vertices near zero (e.g. -5*MIN_VALUE to 0).
++                // Pull both bounds strictly inward and require vertices <= -1.0E-6F and finite.
++                childMaxBound = Math.min(maxBound * (1.0F + 1.0E-4F), -1.0E-6F);
++                childMinBound = (minBound == Float.NEGATIVE_INFINITY)
++                        ? (-Float.MAX_VALUE * 0.5F)
++                        : Math.max(minBound * (1.0F - 1.0E-4F), -Float.MAX_VALUE * 0.5F);
++                if (!Float.isFinite(childMinBound) || !Float.isFinite(childMaxBound) || childMinBound > childMaxBound) {
++                    return volume.maxBlockY();
++                }
++            }
++            DensityVolume cellVol = new DensityVolume(
++                    px.cellSampleCount(), py.cellSampleCount(), pz.cellSampleCount(),
++                    px.cellSampleMinBlock(), py.cellSampleMinBlock(), pz.cellSampleMinBlock(),
++                    px.cellSampleStep(), py.cellSampleStep(), pz.cellSampleStep());
++            int hCoarse = this.input.highestOutsideNegRangeY(context, cellVol, minCheckY, childMinBound, childMaxBound);
++            if (hCoarse >= cellVol.maxBlockY()) {
++                return volume.maxBlockY();
++            }
++            int cY = this.y.cellSize;
++            int firstSafeCellY = (Mth.floorDiv(hCoarse, cY) + 1) * cY;
++            return Math.min(volume.maxBlockY(), Math.max(Math.max(volume.minBlockY(), minCheckY), firstSafeCellY - 1));
++        }
++
++        // PillowMC Wave 12B: fused 4x8x4 trilinear upscale + optional ConstMul + UnarySqueeze in one SIMD pass
++        public boolean trySampleVolumeFusedSqueeze(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume, boolean hasMul, float mul) {
++            if (this.x.mode != UpscaleFunction.Mode.INTERPOLATE_LINEAR
++                    || this.y.mode != UpscaleFunction.Mode.INTERPOLATE_LINEAR
++                    || this.z.mode != UpscaleFunction.Mode.INTERPOLATE_LINEAR) {
++                return false;
++            }
++            Upscaler.AxisPlan px = this.x.planUpsample(volume.minBlockX(), volume.sizeX(), volume.stepBlockX());
++            Upscaler.AxisPlan py = this.y.planUpsample(volume.minBlockY(), volume.sizeY(), volume.stepBlockY());
++            Upscaler.AxisPlan pz = this.z.planUpsample(volume.minBlockZ(), volume.sizeZ(), volume.stepBlockZ());
++            if (px == null || py == null || pz == null || (px.exactlyAligned() && py.exactlyAligned() && pz.exactlyAligned())) {
++                return false;
++            }
++            if (px.cellSize() != 4 || py.cellSize() != 8 || pz.cellSize() != 4
++                    || px.minCellOutput() != 0 || pz.minCellOutput() != 0) {
++                return false;
++            }
++            final int cxCount = px.cellOutputCount();
++            final int cyCount = py.cellOutputCount();
++            final int czCount = pz.cellOutputCount();
++            if (cxCount * 4 != volume.sizeX() || czCount * 4 != volume.sizeZ()
++                    || cxCount >= px.cellSampleCount() || cyCount >= py.cellSampleCount() || czCount >= pz.cellSampleCount()) {
++                return false;
++            }
++            final boolean alignedY = py.minCellOutput() == 0 && cyCount * 8 == volume.sizeY();
++            if (alignedY) {
++                if (!net.minecraft.util.PillowNativeSimd.hasUpscale4x8x4Squeeze()
++                        || (long) cxCount * 4L * (long) cyCount * 8L * (long) czCount * 4L > net.minecraft.util.PillowNativeSimd.MAX_CRITICAL_VOLUME) {
++                    return false;
++                }
++            } else {
++                if (!net.minecraft.util.PillowNativeSimd.hasUpscale4x8x4UnalignedYSqueeze()
++                        || (long) cxCount * 4L * (long) volume.sizeY() * (long) czCount * 4L > net.minecraft.util.PillowNativeSimd.MAX_CRITICAL_VOLUME) {
++                    return false;
++                }
++            }
++            DensityVolume cellVol = new DensityVolume(
++                    px.cellSampleCount(), py.cellSampleCount(), pz.cellSampleCount(),
++                    px.cellSampleMinBlock(), py.cellSampleMinBlock(), pz.cellSampleMinBlock(),
++                    px.cellSampleStep(), py.cellSampleStep(), pz.cellSampleStep());
++            DensityBuffer cachedCells = context.getOrSampleCoarseBuffer(this.input, cellVol);
++            if (cachedCells != null) {
++                if (cachedCells.rawValues() == outputBuffer.rawValues()) {
++                    return false;
++                }
++                if (alignedY) {
++                    net.minecraft.util.PillowNativeSimd.upscaleTrilinear4x8x4SqueezeSegments(
++                            cachedCells.rawValues(), cachedCells.valuesSegment(), outputBuffer.rawValues(), outputBuffer.valuesSegment(),
++                            cxCount, cyCount, czCount, cellVol.strideX(), cellVol.strideZ(), volume.strideX(), volume.strideZ(), hasMul, mul);
++                } else {
++                    net.minecraft.util.PillowNativeSimd.upscaleTrilinear4x8x4UnalignedYSqueezeSegments(
++                            cachedCells.rawValues(), cachedCells.valuesSegment(), outputBuffer.rawValues(), outputBuffer.valuesSegment(),
++                            cxCount, cyCount, czCount, py.minCellOutput(), volume.sizeY(),
++                            cellVol.strideX(), cellVol.strideZ(), volume.strideX(), volume.strideZ(), hasMul, mul);
++                }
++                return true;
++            }
++            try (ScopedDensityBuffer cellBuf = context.acquireBuffer(cellVol)) {
++                if (cellBuf.rawValues() == outputBuffer.rawValues()) {
++                    return false;
++                }
++                this.input.sampleVolume(context, cellBuf, cellVol);
++                if (alignedY) {
++                    net.minecraft.util.PillowNativeSimd.upscaleTrilinear4x8x4SqueezeSegments(
++                            cellBuf.rawValues(), cellBuf.valuesSegment(), outputBuffer.rawValues(), outputBuffer.valuesSegment(),
++                            cxCount, cyCount, czCount, cellVol.strideX(), cellVol.strideZ(), volume.strideX(), volume.strideZ(), hasMul, mul);
++                } else {
++                    net.minecraft.util.PillowNativeSimd.upscaleTrilinear4x8x4UnalignedYSqueezeSegments(
++                            cellBuf.rawValues(), cellBuf.valuesSegment(), outputBuffer.rawValues(), outputBuffer.valuesSegment(),
++                            cxCount, cyCount, czCount, py.minCellOutput(), volume.sizeY(),
++                            cellVol.strideX(), cellVol.strideZ(), volume.strideX(), volume.strideZ(), hasMul, mul);
++                }
++                return true;
++            }
++        }
++
+         private void sampleAndUpscale(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume, Upscaler.AxisPlan x, Upscaler.AxisPlan y, Upscaler.AxisPlan z) {
+             if (x.exactlyAligned() && y.exactlyAligned() && z.exactlyAligned()) {
+                 this.input.sampleVolume(context, outputBuffer, volume);
+             } else {
+                 DensityVolume densityvolume1 = new DensityVolume(x.cellSampleCount(), y.cellSampleCount(), z.cellSampleCount(), x.cellSampleMinBlock(), y.cellSampleMinBlock(), z.cellSampleMinBlock(), x.cellSampleStep(), y.cellSampleStep(), z.cellSampleStep());
++                DensityBuffer cachedCells = context.getOrSampleCoarseBuffer(this.input, densityvolume1);
++                if (cachedCells != null) {
++                    Upscaler.upscale(this.upscalerCache, x, y, z, outputBuffer, volume, cachedCells, densityvolume1);
++                    return;
++                }
+ 
+                 try (ScopedDensityBuffer scopeddensitybuffer = context.acquireBuffer(densityvolume1)) {
+                     this.input.sampleVolume(context, scopeddensitybuffer, densityvolume1);
+@@ -201,6 +398,7 @@ public record UpscaleFunction(DensityFunction input, UpscaleFunction.Axis x, Ups
+ 
+             }
+         }
++        // PillowMC end
+ 
+         @Override
+         public float sampleValue(SamplerContext context, int blockX, int blockY, int blockZ) {
+@@ -223,6 +421,59 @@ public record UpscaleFunction(DensityFunction input, UpscaleFunction.Axis x, Ups
+ 
+     public static record NearestNeighborSampler(DensitySampler input, int cellSizeX, int cellSizeY, int cellSizeZ) implements DensitySampler {
+ 
++        @Override
++        public int checkRangeCoarse(SamplerContext context, DensityVolume volume, float minInc, float maxExc) {
++            if (volume.stepBlockX() != 1 || volume.stepBlockY() != 1 || volume.stepBlockZ() != 1
++                    || volume.size() < 1024 || Float.isNaN(minInc) || Float.isNaN(maxExc)) {
++                return 0;
++            }
++            if (volume.fitsOnGrid(this.cellSizeX, this.cellSizeY, this.cellSizeZ)) {
++                return this.input.checkRangeCoarse(context, volume, minInc, maxExc);
++            }
++            DensityVolume cellVol = this.getCellSampleVolume(volume);
++            DensityBuffer cached = context.getOrSampleCoarseBuffer(this.input, cellVol);
++            if (cached == null) {
++                return 0;
++            }
++            final float[] cells = cached.rawValues();
++            final int len = cellVol.size();
++            float minV = Float.POSITIVE_INFINITY;
++            float maxV = Float.NEGATIVE_INFINITY;
++            for (int idx = 0; idx < len; ++idx) {
++                float v = cells[idx];
++                if (!Float.isFinite(v)) {
++                    return 0;
++                }
++                if (v < minV) minV = v;
++                if (v > maxV) maxV = v;
++            }
++            if (minV >= minInc && maxV < maxExc) return 1;
++            if (maxV < minInc || minV >= maxExc) return 2;
++            return 0;
++        }
++
++        @Override
++        public int highestOutsideNegRangeY(SamplerContext context, DensityVolume volume, int minCheckY, float minBound) {
++            return this.highestOutsideNegRangeY(context, volume, minCheckY, minBound, 0.0F);
++        }
++
++        @Override
++        public int highestOutsideNegRangeY(SamplerContext context, DensityVolume volume, int minCheckY, float minBound, float maxBound) {
++            if (volume.stepBlockX() != 1 || volume.stepBlockY() != 1 || volume.stepBlockZ() != 1) {
++                return volume.maxBlockY();
++            }
++            if (volume.fitsOnGrid(this.cellSizeX, this.cellSizeY, this.cellSizeZ)) {
++                return this.input.highestOutsideNegRangeY(context, volume, minCheckY, minBound, maxBound);
++            }
++            DensityVolume cellVol = this.getCellSampleVolume(volume);
++            int hCoarse = this.input.highestOutsideNegRangeY(context, cellVol, minCheckY, minBound, maxBound);
++            if (hCoarse >= cellVol.maxBlockY()) {
++                return volume.maxBlockY();
++            }
++            int firstSafeCellY = (Mth.floorDiv(hCoarse, this.cellSizeY) + 1) * this.cellSizeY;
++            return Math.min(volume.maxBlockY(), Math.max(Math.max(volume.minBlockY(), minCheckY), firstSafeCellY - 1));
++        }
++
+         @Override
+         public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
+             if (volume.fitsOnGrid(this.cellSizeX, this.cellSizeY, this.cellSizeZ)) {

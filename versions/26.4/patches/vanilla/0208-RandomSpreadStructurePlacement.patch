@@ -1,0 +1,48 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/structure/placement/RandomSpreadStructurePlacement.java b/src/main/java/net/minecraft/world/level/levelgen/structure/placement/RandomSpreadStructurePlacement.java
+index 4e9cb3c..740bfbe 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/structure/placement/RandomSpreadStructurePlacement.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/structure/placement/RandomSpreadStructurePlacement.java
+@@ -13,7 +13,7 @@ import net.minecraft.world.level.levelgen.WorldgenRandom;
+ 
+ public class RandomSpreadStructurePlacement extends AbstractSpreadingStructurePlacement {
+ 
+-    public static final MapCodec<RandomSpreadStructurePlacement> CODEC = RecordCodecBuilder.mapCodec((instance) -> {
++    public static final MapCodec<RandomSpreadStructurePlacement> CODEC = RecordCodecBuilder.<RandomSpreadStructurePlacement>mapCodec((instance) -> {
+         return placementCodec(instance).and(instance.group(Codec.intRange(0, 4096).fieldOf("spacing").forGetter(RandomSpreadStructurePlacement::spacing), Codec.intRange(0, 4096).fieldOf("separation").forGetter(RandomSpreadStructurePlacement::separation), RandomSpreadType.CODEC.optionalFieldOf("spread_type", RandomSpreadType.LINEAR).forGetter(RandomSpreadStructurePlacement::spreadType))).apply(instance, RandomSpreadStructurePlacement::new);
+     }).validate(RandomSpreadStructurePlacement::validate);
+     private final int spacing;
+@@ -49,10 +49,14 @@ public class RandomSpreadStructurePlacement extends AbstractSpreadingStructurePl
+         return this.spreadType;
+     }
+ 
++    // PillowMC: thread-local WorldgenRandom avoids allocating WorldgenRandom + LegacyRandomSource per structure-set check
++    private static final net.minecraft.util.IdleScratch<WorldgenRandom> THREAD_RANDOM =
++            new net.minecraft.util.IdleScratch<>(() -> new WorldgenRandom(new LegacyRandomSource(0L)));
++
+     public ChunkPos getPotentialStructureChunk(long seed, int sourceX, int sourceZ) {
+         int l = Math.floorDiv(sourceX, this.spacing);
+         int i1 = Math.floorDiv(sourceZ, this.spacing);
+-        WorldgenRandom worldgenrandom = new WorldgenRandom(new LegacyRandomSource(0L));
++        WorldgenRandom worldgenrandom = THREAD_RANDOM.get();
+ 
+         worldgenrandom.setLargeFeatureWithSalt(seed, l, i1, this.salt());
+         int j1 = this.spacing - this.separation;
+@@ -64,9 +68,16 @@ public class RandomSpreadStructurePlacement extends AbstractSpreadingStructurePl
+ 
+     @Override
+     protected boolean isPlacementChunk(ChunkGeneratorStructureState state, int sourceX, int sourceZ) {
+-        ChunkPos chunkpos = this.getPotentialStructureChunk(state.getLevelSeed(), sourceX, sourceZ);
++        int l = Math.floorDiv(sourceX, this.spacing);
++        int i1 = Math.floorDiv(sourceZ, this.spacing);
++        WorldgenRandom worldgenrandom = THREAD_RANDOM.get();
++
++        worldgenrandom.setLargeFeatureWithSalt(state.getLevelSeed(), l, i1, this.salt());
++        int j1 = this.spacing - this.separation;
++        int k1 = this.spreadType.evaluate(worldgenrandom, j1);
++        int l1 = this.spreadType.evaluate(worldgenrandom, j1);
+ 
+-        return chunkpos.x() == sourceX && chunkpos.z() == sourceZ;
++        return l * this.spacing + k1 == sourceX && i1 * this.spacing + l1 == sourceZ;
+     }
+ 
+     @Override

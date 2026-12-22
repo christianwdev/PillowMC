@@ -68,6 +68,10 @@ public final class VerifyChunkIoWorldgenAudit {
             field(Level.class, "dimensionTypeRegistration").set(level,
                     registries.lookupOrThrow(Registries.DIMENSION_TYPE).getOrThrow(BuiltinDimensionTypes.OVERWORLD));
             regions();
+            damagedFiles();
+            unreadableEntities();
+            generationOrder();
+            sharedFiles();
             legacyReads();
             sections();
             generation();
@@ -117,6 +121,204 @@ public final class VerifyChunkIoWorldgenAudit {
     private static <T> T shell(Class<T> type) throws Exception {
         Class<?> unsafe = Class.forName("sun.misc.Unsafe");
         return type.cast(unsafe.getMethod("allocateInstance", Class.class).invoke(field(unsafe, "theUnsafe").get(null), type));
+    }
+
+    /** Damage that needs more than freeing one slot, and cases where nothing may be overwritten. */
+    private static void damagedFiles() throws Exception {
+        Path dir = Files.createTempDirectory("pillow-damaged");
+        byte[] record = RegionFile.tryCompressChunk(new CompoundTag());
+        var salvage = method(RegionFile.class, "salvage");
+
+        // A file shorter than its header is moved aside whole.
+        Path truncated = dir.resolve("r.0.0.mca");
+        Files.write(truncated, new byte[5000]);
+        try (var storage = new RegionFileStorage(info, dir, false)) {
+            method(RegionFileStorage.class, "salvage").invoke(storage, POS);
+            check(!Files.exists(truncated), "truncated region left in place");
+            check(copies(dir, "r.0.0.mca").size() == 1 && Files.size(copies(dir, "r.0.0.mca").getFirst()) == 5000, "truncated region not kept");
+            check(storage.read(POS) == null, "truncated region still unreadable");
+        }
+        Files.delete(copies(dir, "r.0.0.mca").getFirst());
+
+        // An external record is copied before it is dropped.
+        ByteBuffer external = ByteBuffer.allocate(3 * 4096);
+        external.putInt(2 << 8 | 1);
+        external.position(2 * 4096).putInt(1).put((byte) (2 | 128));
+        Files.write(truncated, external.array());
+        Path mcc = dir.resolve("c.0.0.mcc");
+        byte[] damaged = {1, 2, 3, 4};
+        Files.write(mcc, damaged);
+        try (var region = new RegionFile(info, truncated, dir, false)) {
+            expect(IOException.class, () -> region.readChunkNbt(POS));
+            salvage.invoke(region, POS);
+            check(!region.hasChunk(POS), "external slot still occupied");
+            check(copies(dir, "c.0.0.mcc").size() == 1
+                    && Arrays.equals(damaged, Files.readAllBytes(copies(dir, "c.0.0.mcc").getFirst())), "external record not kept");
+        }
+
+        // Without a backup, the slot must stay as it is.
+        try (var region = new RegionFile(info, truncated, dir, false)) {
+            region.writePrecompressed(POS, record);
+            field(RegionFile.class, "headerRepairFailed").setBoolean(region, true);
+            expect(IOException.class, () -> salvage.invoke(region, POS));
+            field(RegionFile.class, "headerRepairFailed").setBoolean(region, false);
+            Path away = dir.resolve("away");
+            Files.move(truncated, away);
+            expect(IOException.class, () -> salvage.invoke(region, POS));
+            check(region.hasChunk(POS), "slot freed although its backup failed");
+            Files.move(away, truncated);
+        }
+
+        var worker = shellWorker(dir);
+        worker.close();
+        var late = (CompletableFuture<?>) method(IOWorker.class, "salvage").invoke(worker, POS);
+        check(late.handle((ignored, failure) -> failure instanceof IOException).join(), "salvage during shutdown reported success");
+
+        // Only I/O errors are worth a second read, and an Error must not discard the record.
+        for (Throwable failure : new Throwable[]{new IOException("disk"), new IllegalStateException("codec"), new StackOverflowError()}) {
+            int[] calls = new int[3];
+            try (var storage = new SimpleRegionStorage(info, dir, net.minecraft.util.datafix.DataFixers.getDataFixer(), false,
+                    net.minecraft.util.datafix.DataFixTypes.ENTITY_CHUNK) {
+                @Override public CompletableFuture<Optional<CompoundTag>> read(ChunkPos pos) {
+                    ++calls[0];
+                    return CompletableFuture.failedFuture(failure);
+                }
+                @Override public CompletableFuture<Void> salvage(ChunkPos pos) {
+                    ++calls[1];
+                    return CompletableFuture.completedFuture(null);
+                }
+            }) {
+                var result = storage.readOrSalvage(POS, cause -> {
+                    check(cause == failure, "wrong failure reported");
+                    ++calls[2];
+                });
+                check(result.isCompletedExceptionally() == failure instanceof Error, "wrong result after " + failure);
+            }
+            check(calls[0] == (failure instanceof IOException ? 2 : 1) && calls[1] == (failure instanceof Error ? 0 : 1) && calls[2] == 1,
+                    failure + ": reads, salvages and reports were " + Arrays.toString(calls));
+        }
+    }
+
+    private static List<Path> copies(Path dir, String name) throws IOException {
+        try (var paths = Files.list(dir)) {
+            return paths.filter(path -> path.getFileName().toString().startsWith(name + ".corrupt-")).toList();
+        }
+    }
+
+    private static IOWorker shellWorker(Path dir) throws Exception {
+        var constructor = IOWorker.class.getDeclaredConstructor(RegionStorageInfo.class, Path.class, boolean.class);
+        constructor.setAccessible(true);
+        return constructor.newInstance(info, dir, false);
+    }
+
+    /** Entities that could not be read must not block saving, and must not be replaced by an empty list on disk. */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static void unreadableEntities() throws Exception {
+        var manager = net.minecraft.world.level.entity.PersistentEntitySectionManager.class;
+        var storageType = field(manager, "permanentStorage").getType();
+        int[] stored = {0};
+        boolean[] broken = {true};
+        Object storage = Proxy.newProxyInstance(storageType.getClassLoader(), new Class<?>[]{storageType}, (proxy, called, args) -> {
+            if (called.getName().equals("storeEntities")) ++stored[0];
+            if (!called.getName().equals("loadEntities")) return null;
+            return broken[0] ? CompletableFuture.failedFuture(new IOException("no backup possible"))
+                    : CompletableFuture.completedFuture(new net.minecraft.world.level.entity.ChunkEntities<>(POS, List.of()));
+        });
+        var instance = manager.getConstructors()[0].newInstance(net.minecraft.world.entity.Entity.class, null, storage);
+        var statuses = (Map<Long, Object>) field(manager, "chunkLoadStatuses").get(instance);
+        var loaded = Arrays.stream(field(manager, "chunkLoadStatuses").get(instance).getClass().getClassLoader()
+                .loadClass(manager.getName() + "$ChunkLoadStatus").getEnumConstants()).filter(value -> value.toString().equals("LOADED")).findFirst().orElseThrow();
+        var store = manager.getDeclaredMethod("storeChunkSections", long.class, Consumer.class);
+        store.setAccessible(true);
+        for (int expected = 0; expected < 2; ++expected) {
+            method(manager, "requestChunkLoad").invoke(instance, 0L);
+            check(((Queue) field(manager, "loadingInbox").get(instance)).poll() != null, "failed entity load left the chunk pending");
+            statuses.put(0L, loaded);
+            check((boolean) store.invoke(instance, 0L, (Consumer<Object>) ignored -> {}), "unreadable entity chunk blocks saving");
+            check(stored[0] == expected, "stored " + stored[0] + " entity lists, expected " + expected);
+            broken[0] = false;
+        }
+    }
+
+    private static void generationOrder() throws Exception {
+        Class<?> type = Class.forName("net.minecraft.server.level.GenerationTaskQueue");
+        var constructor = type.getDeclaredConstructor(int.class);
+        constructor.setAccessible(true);
+        Object queue = constructor.newInstance(47);
+        var submit = method(type, "submit");
+        var poll = method(type, "poll");
+        var setLevel = method(type, "setLevel");
+        var setUrgent = method(type, "setUrgent");
+        check(poll.invoke(queue) == null, "empty queue returned a task");
+        submit.invoke(queue, 1L, 40, "far");
+        submit.invoke(queue, 2L, 33, "near");
+        submit.invoke(queue, 3L, 40, "far2");
+        submit.invoke(queue, 4L, 1000, "unloaded");
+        submit.invoke(queue, 2L, 33, "near2");
+        submit.invoke(queue, 5L, 45, "urgent");
+        submit.invoke(queue, 6L, 44, "raised");
+        setUrgent.invoke(queue, 5L, true);
+        setLevel.invoke(queue, 6L, 31);
+        setLevel.invoke(queue, 7L, 31);
+        var order = new ArrayList<Object>();
+        for (Object task; (task = poll.invoke(queue)) != null; ) order.add(task);
+        check(order.equals(List.of("urgent", "raised", "near", "near2", "far", "far2", "unloaded")), "wrong order " + order);
+        submit.invoke(queue, 8L, 20, "next");
+        submit.invoke(queue, 5L, 45, "still urgent");
+        setUrgent.invoke(queue, 5L, false);
+        check("next".equals(poll.invoke(queue)) && "still urgent".equals(poll.invoke(queue)) && poll.invoke(queue) == null, "urgency not cleared");
+
+        // Every submitted task must be taken exactly once when many threads poll.
+        var taken = ConcurrentHashMap.<Object>newKeySet();
+        try (var pool = Executors.newFixedThreadPool(4)) {
+            for (int i = 0; i < 20_000; ++i) {
+                int id = i;
+                submit.invoke(queue, (long) (i % 500), i % 45, id);
+                if (i % 7 == 0) setLevel.invoke(queue, (long) (i % 500), i % 11);
+                pool.execute(() -> {
+                    try {
+                        check(taken.add(poll.invoke(queue)), "task taken twice");
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                });
+            }
+        }
+        check(taken.size() == 20_000 && poll.invoke(queue) == null, "tasks lost: " + taken.size());
+    }
+
+    /** Replacing a file must keep its link and permissions, and cleanup must delete only abandoned library copies. */
+    private static void sharedFiles() throws Exception {
+        Path dir = Files.createTempDirectory("pillow-files");
+        Path real = dir.resolve("real.yml");
+        Path link = dir.resolve("pillow.yml");
+        Files.writeString(real, "config-version: 2\n");
+        boolean posix = Files.getFileStore(dir).supportsFileAttributeView("posix");
+        if (posix) Files.setPosixFilePermissions(real, java.nio.file.attribute.PosixFilePermissions.fromString("rw-rw-r--"));
+        try {
+            Files.createSymbolicLink(link, real);
+        } catch (IOException | UnsupportedOperationException notPermitted) {
+            link = real; // Windows needs a privilege for this
+        }
+        org.spigotmc.PillowConfig.init(link.toFile());
+        check(Files.size(real) > 100 && (link == real || Files.isSymbolicLink(link)), "saving the configuration replaced a link");
+        if (posix) check(Files.getPosixFilePermissions(real).size() == 5, "configuration permissions changed");
+        try (var files = Files.list(dir)) {
+            check(files.count() == (link == real ? 1 : 2), "temporary configuration files left behind");
+        }
+
+        String lib = "lib.test";
+        Path current = Files.createDirectory(dir.resolve("pillowmc-native-1"));
+        Path old = Files.createDirectory(dir.resolve("pillowmc-native-2"));
+        Path recent = Files.createDirectory(dir.resolve("pillowmc-native-3"));
+        Path foreign = Files.createDirectory(dir.resolve("pillowmc-native-4"));
+        for (Path copy : List.of(current, old, recent, foreign)) Files.write(copy.resolve(lib), new byte[1]);
+        Files.write(foreign.resolve("other"), new byte[1]);
+        var hourAgo = java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis() - 3_600_000L);
+        for (Path copy : List.of(current, old, foreign)) Files.setLastModifiedTime(copy, hourAgo);
+        method(PillowNativeSimd.class, "deleteAbandonedCopies").invoke(null, current, lib);
+        check(Files.exists(current.resolve(lib)) && Files.exists(recent.resolve(lib)), "cleanup deleted a library in use");
+        check(!Files.exists(old) && Files.exists(foreign.resolve("other")), "cleanup missed an abandoned copy or deleted another file");
     }
 
     private static ProtoChunk proto() {
@@ -264,6 +466,28 @@ public final class VerifyChunkIoWorldgenAudit {
             check(tag.equals(region.readChunkNbt(healthy)), "healthy update lost");
             expect(IOException.class, () -> region.readChunkNbt(POS));
             check(Arrays.equals(small, Arrays.copyOfRange(Files.readAllBytes(file), 8192, 8192 + small.length)), "overlap overwritten");
+        }
+        try (var region = new RegionFile(info, file, dir, false)) {
+            // Salvage keeps the damaged bytes, then frees only the requested slot.
+            byte[] damaged = Files.readAllBytes(file);
+            var salvage = method(RegionFile.class, "salvage");
+            for (int slot : new int[]{0, 3, 4, 5}) {
+                ChunkPos pos = new ChunkPos(slot, 0);
+                salvage.invoke(region, pos);
+                check(!region.hasChunk(pos) && region.readChunkNbt(pos) == null, "salvaged slot still occupied");
+                region.writePrecompressed(pos, small);
+                check(region.readChunkNbt(pos) != null, "salvaged slot not writable");
+            }
+            expect(IOException.class, () -> region.readChunkNbt(new ChunkPos(1, 0)));
+            check(tag.equals(region.readChunkNbt(healthy)), "salvage changed a healthy record");
+            salvage.invoke(region, new ChunkPos(9, 9));
+            List<Path> copies;
+            try (var paths = Files.list(dir)) {
+                copies = paths.filter(path -> path.getFileName().toString().contains(".corrupt-")).toList();
+            }
+            check(copies.size() == 1 && java.util.Arrays.equals(damaged, Files.readAllBytes(copies.getFirst())),
+                    "salvage must keep exactly one copy of the damaged file, found " + copies);
+            Files.delete(copies.getFirst());
         }
         tag.putInt("value", 17);
 
@@ -653,6 +877,7 @@ public final class VerifyChunkIoWorldgenAudit {
         processor.set(cache, processorCtor.newInstance(cache, level));
         map.visibleChunkMap = new it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap<>();
         field(ChunkMap.class, "pendingUnloads").set(map, new it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap<>());
+        field(ChunkMap.class, "unloadedSinceProbe").set(map, new it.unimi.dsi.fastutil.longs.LongOpenHashSet());
         var probes = new AtomicInteger();
         var joined = new AtomicReference<CompletableFuture<?>>();
         var load = method(ServerChunkCache.class, "getChunkAtAsyncMainThread");
@@ -953,8 +1178,17 @@ public final class VerifyChunkIoWorldgenAudit {
         var context = new PlacementContext(mixed, generator, Optional.of(placed), skip, 0, 0);
         check(!BiomeFilter.biome().shouldPlace(context, random, BlockPos.ZERO) && queried.get() == 1, "filtered biome bypass");
         expect(IllegalStateException.class, () -> placer.place(placed, random, BlockPos.ZERO));
-        for (String stack : List.of("positions", "modifiedPositions", "modifierIndices"))
-            check(((Collection<?>) field(FeaturePlacer.class, stack).get(placer)).isEmpty(), "retained " + stack);
+        boolean hasPrimitiveStack = false;
+        for (var f : FeaturePlacer.class.getDeclaredFields()) {
+            if (f.getName().equals("stackSize")) { hasPrimitiveStack = true; break; }
+        }
+        if (hasPrimitiveStack) {
+            check(field(FeaturePlacer.class, "stackSize").getInt(placer) == 0, "retained stackSize");
+            check(((Collection<?>) field(FeaturePlacer.class, "modifiedPositions").get(placer)).isEmpty(), "retained modifiedPositions");
+        } else {
+            for (String stack : List.of("positions", "modifiedPositions", "modifierIndices"))
+                check(((Collection<?>) field(FeaturePlacer.class, stack).get(placer)).isEmpty(), "retained " + stack);
+        }
         bad.broken = false;
         placer.place(placed, random, BlockPos.ZERO);
         check(visited.equals(List.of(BlockPos.ZERO, BlockPos.ZERO.above(), BlockPos.ZERO.above(), BlockPos.ZERO.above(2))), "dirty placement stack");

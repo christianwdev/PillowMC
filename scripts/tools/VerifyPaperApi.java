@@ -533,6 +533,8 @@ public final class VerifyPaperApi extends JavaPlugin {
         final double targetZ = (tpZ << 4) + 8.5;
         Location mutableLoc = new Location(world, targetX, targetY, targetZ, 45.0f, 10.0f);
         CompletableFuture<Boolean> tpFuture = pig.teleportAsync(mutableLoc, TeleportCause.PLUGIN);
+        // Phase 2 reuses the pig. Keep its new chunk loaded, or it may unload with the pig before then.
+        tpFuture.thenRun(() -> world.setChunkForceLoaded(tpX, tpZ, true));
         // Mutate immediately after call to prove defensive clone
         mutableLoc.setX(0.0);
         mutableLoc.setZ(0.0);
@@ -650,7 +652,7 @@ public final class VerifyPaperApi extends JavaPlugin {
                                 check(recovered != null && recovered.getX() == staleX && recovered.getZ() == staleZ,
                                         "gen=true after rejected gen=false must generate cleanly");
                                 check(countAsyncLoadTickets(world, staleX, staleZ) == 0, "no leaked ticket after stale recovery");
-                                check(Boolean.TRUE.equals(offThreadTp.getNow(Boolean.FALSE)), "off-thread teleportAsync succeeded");
+                                check(Boolean.TRUE.equals(offThreadTp.getNow(Boolean.FALSE)), "off-thread teleportAsync succeeded (valid=" + pig.isValid() + ", dead=" + pig.isDead() + ")");
                                 check(Math.abs(pig.getLocation().getX() - ((tp2X << 4) + 4.5)) < 1e-4, "off-thread teleportAsync moved pig");
                                 check(countAsyncLoadTickets(world, tp2X, tp2Z) == 0, "no leaked ticket after off-thread tp");
                                 check(crossWorldEventFired.get(), "cross-world EntityTeleportEvent must fire");

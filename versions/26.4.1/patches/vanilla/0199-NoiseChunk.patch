@@ -1,0 +1,414 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/NoiseChunk.java b/src/main/java/net/minecraft/world/level/levelgen/NoiseChunk.java
+index d52f974..ffc485b 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/NoiseChunk.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/NoiseChunk.java
+@@ -20,6 +20,7 @@ public class NoiseChunk implements AutoCloseable {
+ 
+     private final RandomState randomState;
+     private final DensityVolume volume;
++    private final DensityVolume sampledVolume;
+     private final Aquifer aquifer;
+     private final DensityBufferPool bufferPool;
+     private final SamplerContext samplerContext;
+@@ -27,6 +28,46 @@ public class NoiseChunk implements AutoCloseable {
+     private final ScopedDensityBuffer densityBuffer;
+     private final int[] columnMaxYs;
+     private final NoiseColumn mutableColumn;
++    // PillowMC: fast-path flags for standard Aquifer implementations (NoiseBasedAquifer / createDisabled)
++    private final boolean standardAquifer;
++    private final int guaranteedAirAboveY;
++    // PillowMC Wave 21: native 26.4.1 chunk-level aquifer evaluation (pooled per worker thread)
++    private static final BlockState WATER_STATE = net.minecraft.world.level.block.Blocks.WATER.defaultBlockState();
++    private static final BlockState LAVA_STATE = net.minecraft.world.level.block.Blocks.LAVA.defaultBlockState();
++    private static final BlockState[] NATIVE_STATE_LUT = new BlockState[] {
++        NoiseColumn.AIR, NoiseColumn.SOLID, WATER_STATE, LAVA_STATE
++    };
++    private static final class NativeChunkScratch {
++        boolean inUse;
++        byte[] blocks = new byte[256 * 256];
++        java.lang.foreign.MemorySegment blocksSeg = java.lang.foreign.MemorySegment.ofArray(blocks);
++        final byte[] colHasFluids = new byte[256];
++        final java.lang.foreign.MemorySegment colHasFluidsSeg = java.lang.foreign.MemorySegment.ofArray(colHasFluids);
++        final int[] sectionSolidCounts = new int[64];
++        final java.lang.foreign.MemorySegment sectionSolidCountsSeg = java.lang.foreign.MemorySegment.ofArray(sectionSolidCounts);
++        final int[] columnMaxYs = new int[256];
++        final java.lang.foreign.MemorySegment columnMaxYsSeg = java.lang.foreign.MemorySegment.ofArray(columnMaxYs);
++        final int[] cursorState = new int[5];
++        final java.lang.foreign.MemorySegment cursorStateSeg = java.lang.foreign.MemorySegment.ofArray(cursorState);
++
++        void ensureBlocks(int len) {
++            if (this.blocks.length < len) {
++                this.blocks = new byte[Math.max(len, this.blocks.length << 1)];
++                this.blocksSeg = java.lang.foreign.MemorySegment.ofArray(this.blocks);
++            }
++        }
++    }
++    private static final net.minecraft.util.IdleScratch<NativeChunkScratch> NATIVE_CHUNK_SCRATCH =
++            new net.minecraft.util.IdleScratch<>(NativeChunkScratch::new);
++    private @Nullable NativeChunkScratch leasedNativeScratch;
++    private byte @Nullable [] nativeBlocks;
++    private java.lang.foreign.@Nullable MemorySegment nativeBlocksSeg;
++    private byte @Nullable [] nativeColHasFluids;
++    private int @Nullable [] nativeSectionSolidCounts;
++    private int nativeMinSecY;
++    private int nativeSecCount;
++
++    private static final boolean SKY_PRUNE_264 = !"false".equalsIgnoreCase(System.getProperty("pillowmc.skyPrune264"));
+ 
+     public NoiseChunk(RandomState randomState, DensityVolume volume, ContextMap samplerFields, DensityFunction finalDensity, Aquifer.@Nullable Config aquifer, Aquifer.FluidPicker globalFluidPicker) {
+         this.randomState = randomState;
+@@ -38,37 +79,174 @@ public class NoiseChunk implements AutoCloseable {
+ 
+         if (aquifer != null && !SharedConstants.DEBUG_DISABLE_AQUIFERS) {
+             try (Zone zone = profilerfiller.zone("initializeAquifer")) {
+-                this.aquifer = aquifer.create(this.cachingSamplers, randomState.getOrCreateRandomFactory(Identifier.withDefaultNamespace("aquifer")), volume, globalFluidPicker);
++                RandomState.SurfaceTileCache sharedSurfCache = !samplerFields.has(net.minecraft.world.level.levelgen.blending.Blender.CONTEXT_KEY)
++                        ? randomState.getOrInitSurfaceLevelCache(aquifer.surfaceLevel())
++                        : null;
++                this.aquifer = aquifer.createPooled(this.cachingSamplers, randomState.getOrCreateRandomFactory(Identifier.withDefaultNamespace("aquifer")), volume, globalFluidPicker, sharedSurfCache);
++            }
++            if (this.aquifer instanceof Aquifer.NoiseBasedAquifer nba) {
++                this.standardAquifer = true;
++                this.guaranteedAirAboveY = nba.guaranteedAirAboveY();
++            } else {
++                this.standardAquifer = false;
++                this.guaranteedAirAboveY = Integer.MAX_VALUE;
+             }
+         } else {
+             this.aquifer = Aquifer.createDisabled(globalFluidPicker);
++            this.standardAquifer = true;
++            this.guaranteedAirAboveY = Aquifer.NoiseBasedAquifer.guaranteedAirAboveYForPicker(globalFluidPicker);
++        }
++
++        try {
++        DensityVolume sampleVol = volume;
++        net.minecraft.world.level.levelgen.densityfunction.DensitySampler.Bound finalDensitySampler = this.cachingSamplers.get(finalDensity);
++        // PillowMC Wave 21: top-down sky-section pruning skips ~50-60% of 3D density volume & upscaling above terrain
++        if (SKY_PRUNE_264
++                && this.standardAquifer
++                && volume.sizeY() > 64
++                && volume.stepBlockX() == 1 && volume.stepBlockY() == 1 && volume.stepBlockZ() == 1
++                && this.guaranteedAirAboveY < volume.maxBlockY()) {
++            int prunedY = finalDensitySampler.highestOutsideNegRangeY(volume, this.guaranteedAirAboveY + 1, Float.NEGATIVE_INFINITY);
++            int topNeededY = Math.max(this.guaranteedAirAboveY, prunedY);
++            int alignedMaxY = Math.min(volume.maxBlockY(), topNeededY | 15);
++            if (alignedMaxY >= volume.minBlockY() && alignedMaxY <= volume.maxBlockY() - 16) {
++                int subSizeY = alignedMaxY - volume.minBlockY() + 1;
++                sampleVol = new DensityVolume(volume.sizeX(), subSizeY, volume.sizeZ(), volume.minBlockX(), volume.minBlockY(), volume.minBlockZ(), 1, 1, 1);
++            }
+         }
++        this.sampledVolume = sampleVol;
+ 
+         try (Zone zone1 = profilerfiller.zone("sampleDensityBuffer")) {
+-            this.densityBuffer = this.cachingSamplers.get(finalDensity).sampleVolume(volume);
++            this.densityBuffer = finalDensitySampler.sampleVolume(sampleVol);
+         }
+ 
++        int[] colMax = null;
+         try (Zone zone2 = profilerfiller.zone("findColumnMaxYs")) {
+-            this.columnMaxYs = new int[volume.sizeX() * volume.sizeZ()];
++            final float[] raw = this.densityBuffer.rawValues();
++            final int sizeX = sampleVol.sizeX();
++            final int sizeZ = sampleVol.sizeZ();
++
++            boolean evaluatedNative = false;
++            if (sizeX == 16 && sizeZ == 16
++                    && sampleVol.stepBlockX() == 1 && sampleVol.stepBlockY() == 1 && sampleVol.stepBlockZ() == 1
++                    && sampleVol.sizeY() > 0 && sampleVol.sizeY() <= 512
++                    && this.aquifer instanceof Aquifer.NoiseBasedAquifer nba
++                    && nba.canUseNativeChunkEval()) {
++                int minSecY = sampleVol.minBlockY() >> 4;
++                int maxSecY = sampleVol.maxBlockY() >> 4;
++                int secCount = maxSecY - minSecY + 1;
++                if (secCount > 0 && secCount <= 64) {
++                    NativeChunkScratch pooled = NATIVE_CHUNK_SCRATCH.get();
++                    NativeChunkScratch sc;
++                    boolean leased;
++                    if (!pooled.inUse) {
++                        pooled.inUse = true;
++                        sc = pooled;
++                        leased = true;
++                    } else {
++                        sc = new NativeChunkScratch();
++                        leased = false;
++                    }
++                    try {
++                        sc.ensureBlocks(256 * sampleVol.sizeY());
++                        if (nba.evalChunkNative(
++                                raw, sampleVol.sizeY(),
++                                sampleVol.minBlockX(), sampleVol.minBlockY(), sampleVol.minBlockZ(),
++                                minSecY, secCount,
++                                sc.columnMaxYs, sc.columnMaxYsSeg, sc.blocks, sc.colHasFluids, sc.sectionSolidCounts, sc.cursorState,
++                                sc.blocksSeg, sc.colHasFluidsSeg, sc.sectionSolidCountsSeg, sc.cursorStateSeg)) {
++                            colMax = sc.columnMaxYs;
++                            this.leasedNativeScratch = leased ? sc : null;
++                            this.nativeBlocks = sc.blocks;
++                            this.nativeBlocksSeg = sc.blocksSeg;
++                            this.nativeColHasFluids = sc.colHasFluids;
++                            this.nativeSectionSolidCounts = sc.sectionSolidCounts;
++                            this.nativeMinSecY = minSecY;
++                            this.nativeSecCount = secCount;
++                            evaluatedNative = true;
++                        }
++                    } finally {
++                        if (!evaluatedNative && leased) {
++                            sc.inUse = false;
++                        }
++                    }
++                }
++            }
+ 
+-            for (int i = 0; i < volume.sizeZ(); ++i) {
+-                for (int j = 0; j < volume.sizeX(); ++j) {
+-                    this.columnMaxYs[j + i * volume.sizeX()] = findColumnMaxY(volume, j, i, this.densityBuffer, this.aquifer);
++            if (!evaluatedNative) {
++                colMax = new int[sizeX * sizeZ];
++                // X-outer loop matches 26.4.1 X-outer DensityVolume layout for sequential cache access
++                for (int j = 0; j < sizeX; ++j) {
++                    for (int i = 0; i < sizeZ; ++i) {
++                        colMax[j + i * sizeX] = findColumnMaxY(sampleVol, j, i, raw, this.aquifer, this.standardAquifer, this.guaranteedAirAboveY);
++                    }
+                 }
+             }
+         }
++        this.columnMaxYs = colMax;
+ 
+         this.mutableColumn = new NoiseColumn(volume.minBlockY(), volume.sizeY());
++        } catch (Throwable t) {
++            if (this.leasedNativeScratch != null) {
++                this.leasedNativeScratch.inUse = false;
++                this.leasedNativeScratch = null;
++            }
++            if (this.aquifer instanceof Aquifer.NoiseBasedAquifer nba) {
++                nba.releaseScratch();
++            }
++            throw t;
++        }
+     }
+ 
+-    private static int findColumnMaxY(DensityVolume volume, int x, int z, ScopedDensityBuffer densityBuffer, Aquifer aquifer) {
++    boolean hasNativeBlocks() {
++        return this.nativeBlocks != null;
++    }
++
++    byte @Nullable [] nativeBlocksArray() {
++        return this.nativeBlocks;
++    }
++
++    java.lang.foreign.@Nullable MemorySegment nativeBlocksSegment() {
++        return this.nativeBlocksSeg;
++    }
++
++    int nativeSampledSizeY() {
++        return this.sampledVolume.sizeY();
++    }
++
++    int nativeSectionSolidCount(int worldSecY) {
++        int[] counts = this.nativeSectionSolidCounts;
++        if (counts == null) {
++            return -1;
++        }
++        int idx = worldSecY - this.nativeMinSecY;
++        return (idx >= 0 && idx < this.nativeSecCount) ? counts[idx] : 0;
++    }
++
++    private static int findColumnMaxY(DensityVolume volume, int x, int z, float[] raw, Aquifer aquifer, boolean standardAquifer, int airAboveY) {
+         int k = volume.blockX(x);
+         int l = volume.blockZ(z);
+         int i1 = volume.indexUnchecked(x, volume.sizeY() - 1, z);
++        if (standardAquifer) {
++            for (int j1 = volume.sizeY() - 1; j1 >= 0; --j1) {
++                float f = raw[i1--];
++                if (f > 0.0F) {
++                    return j1;
++                }
++                int k1 = volume.blockY(j1);
++                if (k1 > airAboveY) {
++                    continue;
++                }
++                if (aquifer.computeSubstance(k, k1, l, (double) f) != NoiseColumn.AIR) {
++                    return j1;
++                }
++            }
++            return -1;
++        }
+ 
+         for (int j1 = volume.sizeY() - 1; j1 >= 0; --j1) {
+             int k1 = volume.blockY(j1);
+-            float f = densityBuffer.get(i1--);
++            float f = raw[i1--];
+             BlockState blockstate = aquifer.computeSubstance(k, k1, l, (double) f);
+ 
+             if (blockstate != NoiseColumn.AIR) {
+@@ -91,32 +269,139 @@ public class NoiseChunk implements AutoCloseable {
+         return this.cachingSamplers;
+     }
+ 
++    public DensityBufferPool bufferPool() {
++        return this.bufferPool;
++    }
++
+     private int getColumnMaxY(int x, int z) {
+         return this.columnMaxYs[x + z * this.volume.sizeX()];
+     }
+ 
++    // PillowMC Wave 4: O(1) column metadata accessors let ChunkTerrainBuilder bypass NoiseColumn BlockState[] decoding on uncarved native columns
++    int columnTopIndexY(int x, int z) {
++        return this.columnMaxYs[x + (z << 4)];
++    }
++
++    int columnSurfaceGradientX(int x, int z) {
++        int zRow = z << 4;
++        return this.columnMaxYs[Math.min(x + 1, 15) + zRow] - this.columnMaxYs[Math.max(x - 1, 0) + zRow];
++    }
++
++    int columnSurfaceGradientZ(int x, int z) {
++        return this.columnMaxYs[x + (Math.min(z + 1, 15) << 4)] - this.columnMaxYs[x + (Math.max(z - 1, 0) << 4)];
++    }
++
++    boolean columnHasFluids(int x, int z) {
++        byte[] arr = this.nativeColHasFluids;
++        return arr != null && arr[(x << 4) | z] != 0;
++    }
++
+     public NoiseColumn prepareColumn(int x, int z) {
++        return this.prepareColumn(x, z, null, 0, 0);
++    }
++
++    public NoiseColumn prepareColumn(int x, int z, boolean @Nullable [] fullSolidSec, int minSecY, int minDecodeIdx) {
+         int k = this.getColumnMaxY(x, z);
+         NoiseColumn noisecolumn = this.mutableColumn;
+-
+-        Arrays.fill(noisecolumn.blocks, NoiseColumn.AIR);
+-        noisecolumn.fluidUpdates.clear();
++        final BlockState[] blocks = noisecolumn.blocks;
++        int prevTop = noisecolumn.topIndexY;
++        if (prevTop > k) {
++            Arrays.fill(blocks, Math.max(0, k + 1), prevTop + 1, NoiseColumn.AIR);
++        }
++        if (noisecolumn.hasFluidUpdates) {
++            noisecolumn.fluidUpdates.clear();
++            noisecolumn.hasFluidUpdates = false;
++        }
+         noisecolumn.topIndexY = k;
+         noisecolumn.surfaceGradientX = this.getColumnMaxY(Math.min(x + 1, this.volume.sizeX() - 1), z) - this.getColumnMaxY(Math.max(x - 1, 0), z);
+         noisecolumn.surfaceGradientZ = this.getColumnMaxY(x, Math.min(z + 1, this.volume.sizeZ() - 1)) - this.getColumnMaxY(x, Math.max(z - 1, 0));
+-        int l = this.volume.blockX(x);
+-        int i1 = this.volume.blockZ(z);
+-        int j1 = this.volume.indexUnchecked(x, 0, z);
+ 
+-        for (int k1 = 0; k1 <= k; ++k1) {
+-            int l1 = this.volume.blockY(k1);
+-            float f = this.densityBuffer.get(j1++);
+-            BlockState blockstate = this.aquifer.computeSubstance(l, l1, i1, (double) f);
++        final byte[] nb = this.nativeBlocks;
++        if (nb != null) {
++            if (k < 0) {
++                noisecolumn.nativeBlocks = null;
++                return noisecolumn;
++            }
++            final int colXZ = (x << 4) | z;
++            final int colBase = colXZ * this.sampledVolume.sizeY();
++            noisecolumn.nativeBlocks = nb;
++            noisecolumn.nativeColBase = colBase;
++            final boolean colFluids = this.nativeColHasFluids[colXZ] != 0;
++            final BlockState[] lut = NATIVE_STATE_LUT;
++            final int minBlockY = this.sampledVolume.minBlockY();
++            final int startIdx = Math.max(0, minDecodeIdx);
++            if (!colFluids) {
++                if (fullSolidSec != null && (minBlockY & 15) == 0) {
++                    final int baseSecOff = (minBlockY >> 4) - minSecY;
++                    final int fullLen = fullSolidSec.length;
++                    int k1 = startIdx;
++                    while (k1 <= k) {
++                        int sIdx = baseSecOff + (k1 >> 4);
++                        int secEnd = Math.min(k, (k1 | 15));
++                        if (sIdx >= 0 && sIdx < fullLen && fullSolidSec[sIdx]) {
++                            k1 = secEnd + 1;
++                            continue;
++                        }
++                        for (; k1 <= secEnd; ++k1) {
++                            blocks[k1] = lut[nb[colBase + k1] & 3];
++                        }
++                    }
++                } else {
++                    for (int k1 = startIdx; k1 <= k; ++k1) {
++                        blocks[k1] = lut[nb[colBase + k1] & 3];
++                    }
++                }
++            } else {
++                for (int k1 = startIdx; k1 <= k; ++k1) {
++                    byte b = nb[colBase + k1];
++                    blocks[k1] = lut[b & 3];
++                    if ((b & 0x10) != 0) {
++                        noisecolumn.fluidUpdates.set(k1);
++                        noisecolumn.hasFluidUpdates = true;
++                    }
++                }
++            }
++            return noisecolumn;
++        }
+ 
+-            if (blockstate != NoiseColumn.AIR) {
+-                noisecolumn.blocks[k1] = blockstate;
+-                if (blockstate != NoiseColumn.SOLID && this.aquifer.shouldScheduleFluidUpdate()) {
++        noisecolumn.nativeBlocks = null;
++        int l = this.sampledVolume.blockX(x);
++        int i1 = this.sampledVolume.blockZ(z);
++        int j1 = this.sampledVolume.indexUnchecked(x, 0, z);
++        final float[] raw = this.densityBuffer.rawValues();
++        final Aquifer aq = this.aquifer;
++
++        if (this.standardAquifer) {
++            final int minBlockY = this.sampledVolume.minBlockY();
++            final int stepY = this.sampledVolume.stepBlockY();
++            final int airAbove = this.guaranteedAirAboveY;
++            for (int k1 = 0; k1 <= k; ++k1) {
++                float f = raw[j1++];
++                if (f > 0.0F) {
++                    blocks[k1] = NoiseColumn.SOLID;
++                    continue;
++                }
++                int l1 = minBlockY + k1 * stepY;
++                if (l1 > airAbove) {
++                    blocks[k1] = NoiseColumn.AIR;
++                    continue;
++                }
++                BlockState blockstate = aq.computeSubstance(l, l1, i1, (double) f);
++                blocks[k1] = blockstate;
++                if (blockstate != NoiseColumn.AIR && blockstate != NoiseColumn.SOLID && aq.shouldScheduleFluidUpdate()) {
+                     noisecolumn.fluidUpdates.set(k1);
++                    noisecolumn.hasFluidUpdates = true;
++                }
++            }
++        } else {
++            for (int k1 = 0; k1 <= k; ++k1) {
++                int l1 = this.sampledVolume.blockY(k1);
++                float f = raw[j1++];
++                BlockState blockstate = aq.computeSubstance(l, l1, i1, (double) f);
++                blocks[k1] = blockstate;
++                if (blockstate != NoiseColumn.AIR && blockstate != NoiseColumn.SOLID && aq.shouldScheduleFluidUpdate()) {
++                    noisecolumn.fluidUpdates.set(k1);
++                    noisecolumn.hasFluidUpdates = true;
+                 }
+             }
+         }
+@@ -139,8 +424,17 @@ public class NoiseChunk implements AutoCloseable {
+ 
+         return this.volume.blockY(i);
+     }
+-
+     public void close() {
++        if (this.leasedNativeScratch != null) {
++            this.leasedNativeScratch.inUse = false;
++            this.leasedNativeScratch = null;
++        }
++        if (this.aquifer instanceof Aquifer.NoiseBasedAquifer nba) {
++            nba.releaseScratch();
++        }
++        this.nativeBlocks = null;
++        this.nativeColHasFluids = null;
++        this.nativeSectionSolidCounts = null;
+         this.densityBuffer.close();
+         this.samplerContext.clearCaches();
+         this.randomState.releaseDensityBufferPool(this.bufferPool);

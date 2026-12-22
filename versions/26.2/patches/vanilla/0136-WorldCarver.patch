@@ -1,0 +1,197 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/carver/WorldCarver.java b/src/main/java/net/minecraft/world/level/levelgen/carver/WorldCarver.java
+index 1baa770..b9f02c6 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/carver/WorldCarver.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/carver/WorldCarver.java
+@@ -69,28 +69,52 @@ public abstract class WorldCarver<C extends CarverConfiguration> {
+ 
+         if (Math.abs(x - d5) <= d7 && Math.abs(z - d6) <= d7) {
+             int i = chunkpos.getMinBlockX();
+-            int j = chunkpos.getMinBlockZ();
+             int k = Math.max(Mth.floor(x - horizontalRadius) - i - 1, 0);
+             int l = Math.min(Mth.floor(x + horizontalRadius) - i, 15);
++            if (k > l) {
++                return false;
++            }
++            int j = chunkpos.getMinBlockZ();
++            int l1 = Math.max(Mth.floor(z - horizontalRadius) - j - 1, 0);
++            int i2 = Math.min(Mth.floor(z + horizontalRadius) - j, 15);
++            if (l1 > i2) {
++                return false;
++            }
+             int i1 = Math.max(Mth.floor(y - verticalRadius) - 1, context.getMinGenY() + 1);
+             int j1 = chunk.isUpgrading() ? 0 : 7;
+             int k1 = Math.min(Mth.floor(y + verticalRadius) + 1, context.getMinGenY() + context.getGenDepth() - 1 - j1);
+-            int l1 = Math.max(Mth.floor(z - horizontalRadius) - j - 1, 0);
+-            int i2 = Math.min(Mth.floor(z + horizontalRadius) - j, 15);
++            if (k1 <= i1) {
++                return false;
++            }
+             boolean flag = false;
+             BlockPos.MutableBlockPos blockpos_mutableblockpos = new BlockPos.MutableBlockPos();
+             BlockPos.MutableBlockPos blockpos_mutableblockpos1 = new BlockPos.MutableBlockPos();
++            MutableBoolean mutableboolean = new MutableBoolean(false);
++            double[] d9Arr = mask.pillowD9Scratch;
++            double[] d9SqArr = mask.pillowD9SqScratch;
++            for (int l2 = l1; l2 <= i2; ++l2) {
++                double d9 = ((double) chunkpos.getBlockZ(l2) + 0.5D - z) / horizontalRadius;
++                int off = l2 - l1;
++                d9Arr[off] = d9;
++                d9SqArr[off] = d9 * d9;
++            }
+ 
+             for (int j2 = k; j2 <= l; ++j2) {
+                 int k2 = chunkpos.getBlockX(j2);
+                 double d8 = ((double) k2 + 0.5D - x) / horizontalRadius;
++                double d8Sq = d8 * d8;
++                if (d8Sq >= 1.0D) {
++                    continue;
++                }
+ 
+                 for (int l2 = l1; l2 <= i2; ++l2) {
+-                    int i3 = chunkpos.getBlockZ(l2);
+-                    double d9 = ((double) i3 + 0.5D - z) / horizontalRadius;
++                    int off = l2 - l1;
++                    double d9Sq = d9SqArr[off];
+ 
+-                    if (d8 * d8 + d9 * d9 < 1.0D) {
+-                        MutableBoolean mutableboolean = new MutableBoolean(false);
++                    if (d8Sq + d9Sq < 1.0D) {
++                        int i3 = chunkpos.getBlockZ(l2);
++                        double d9 = d9Arr[off];
++                        mutableboolean.setFalse();
+ 
+                         for (int j3 = k1; j3 > i1; --j3) {
+                             double d10 = ((double) j3 - 0.5D - y) / verticalRadius;
+@@ -111,6 +135,132 @@ public abstract class WorldCarver<C extends CarverConfiguration> {
+         }
+     }
+ 
++    // PillowMC Wave 25C: O(1) analytic cave ellipsoid Y-range with exact IEEE-754 endpoint verification & zero-lambda skip check
++    protected boolean carveCaveEllipsoid(CarvingContext context, C configuration, ChunkAccess chunk, Function<BlockPos, Holder<Biome>> biomeGetter, Aquifer aquifer, double x, double y, double z, double horizontalRadius, double verticalRadius, double floorLevel, CarvingMask mask, WorldCarver.CarveSkipChecker fallbackChecker) {
++        if (!(verticalRadius > 0.0D)) {
++            return this.carveEllipsoid(context, configuration, chunk, biomeGetter, aquifer, x, y, z, horizontalRadius, verticalRadius, mask, fallbackChecker);
++        }
++        ChunkPos chunkpos = chunk.getPos();
++        double d5 = (double) chunkpos.getMiddleBlockX();
++        double d6 = (double) chunkpos.getMiddleBlockZ();
++        double d7 = 16.0D + horizontalRadius * 2.0D;
++
++        if (Math.abs(x - d5) > d7 || Math.abs(z - d6) > d7) {
++            return false;
++        }
++        int i = chunkpos.getMinBlockX();
++        int k = Math.max(Mth.floor(x - horizontalRadius) - i - 1, 0);
++        int l = Math.min(Mth.floor(x + horizontalRadius) - i, 15);
++        if (k > l) {
++            return false;
++        }
++        int j = chunkpos.getMinBlockZ();
++        int l1 = Math.max(Mth.floor(z - horizontalRadius) - j - 1, 0);
++        int i2 = Math.min(Mth.floor(z + horizontalRadius) - j, 15);
++        if (l1 > i2) {
++            return false;
++        }
++        int i1 = Math.max(Mth.floor(y - verticalRadius) - 1, context.getMinGenY() + 1);
++        int j1 = chunk.isUpgrading() ? 0 : 7;
++        int k1 = Math.min(Mth.floor(y + verticalRadius) + 1, context.getMinGenY() + context.getGenDepth() - 1 - j1);
++        if (k1 <= i1) {
++            return false;
++        }
++        boolean flag = false;
++        boolean debug = isDebugEnabled(configuration);
++        BlockPos.MutableBlockPos blockpos_mutableblockpos = new BlockPos.MutableBlockPos();
++        BlockPos.MutableBlockPos blockpos_mutableblockpos1 = new BlockPos.MutableBlockPos();
++        MutableBoolean mutableboolean = new MutableBoolean(false);
++        double[] d9SqArr = mask.pillowD9SqScratch;
++        for (int l2 = l1; l2 <= i2; ++l2) {
++            double d9 = ((double) (j + l2) + 0.5D - z) / horizontalRadius;
++            d9SqArr[l2 - l1] = d9 * d9;
++        }
++
++        for (int j2 = k; j2 <= l; ++j2) {
++            int k2 = i + j2;
++            double d8 = ((double) k2 + 0.5D - x) / horizontalRadius;
++            double d8Sq = d8 * d8;
++            if (d8Sq >= 1.0D) {
++                continue;
++            }
++            for (int l2 = l1; l2 <= i2; ++l2) {
++                double d9Sq = d9SqArr[l2 - l1];
++                if (d8Sq + d9Sq < 1.0D) {
++                    double rem = 1.0D - (d8Sq + d9Sq);
++                    double r = Math.sqrt(rem);
++                    double minD10 = Math.max(-r, floorLevel);
++                    if (minD10 >= r) {
++                        continue;
++                    }
++                    int hiY = Math.min(k1, Mth.floor(y + 0.5D + r * verticalRadius));
++                    if (hiY <= i1) {
++                        hiY = i1 + 1;
++                    }
++                    double d10Hi = ((double) hiY - 0.5D - y) / verticalRadius;
++                    if (d10Hi <= floorLevel || d8Sq + d10Hi * d10Hi + d9Sq >= 1.0D) {
++                        --hiY;
++                        while (hiY > i1) {
++                            double d10 = ((double) hiY - 0.5D - y) / verticalRadius;
++                            if (d10 <= floorLevel || d8Sq + d10 * d10 + d9Sq >= 1.0D) {
++                                --hiY;
++                            } else {
++                                break;
++                            }
++                        }
++                    } else {
++                        while (hiY < k1) {
++                            double d10 = ((double) (hiY + 1) - 0.5D - y) / verticalRadius;
++                            if (d10 <= floorLevel || d8Sq + d10 * d10 + d9Sq >= 1.0D) {
++                                break;
++                            }
++                            ++hiY;
++                        }
++                    }
++                    if (hiY <= i1) {
++                        continue;
++                    }
++                    int loY = Math.max(i1 + 1, Mth.ceil(y + 0.5D + minD10 * verticalRadius));
++                    if (loY > hiY) {
++                        loY = hiY;
++                    }
++                    double d10Lo = ((double) loY - 0.5D - y) / verticalRadius;
++                    if (d10Lo <= floorLevel || d8Sq + d10Lo * d10Lo + d9Sq >= 1.0D) {
++                        ++loY;
++                        while (loY <= hiY) {
++                            double d10 = ((double) loY - 0.5D - y) / verticalRadius;
++                            if (d10 <= floorLevel || d8Sq + d10 * d10 + d9Sq >= 1.0D) {
++                                ++loY;
++                            } else {
++                                break;
++                            }
++                        }
++                    } else {
++                        while (loY > i1 + 1) {
++                            double d10 = ((double) (loY - 1) - 0.5D - y) / verticalRadius;
++                            if (d10 <= floorLevel || d8Sq + d10 * d10 + d9Sq >= 1.0D) {
++                                break;
++                            }
++                            --loY;
++                        }
++                    }
++                    if (loY <= hiY) {
++                        int i3 = j + l2;
++                        mutableboolean.setFalse();
++                        for (int j3 = hiY; j3 >= loY; --j3) {
++                            if (!mask.get(j2, j3, l2) || debug) {
++                                mask.set(j2, j3, l2);
++                                blockpos_mutableblockpos.set(k2, j3, i3);
++                                flag |= this.carveBlock(context, configuration, chunk, biomeGetter, mask, blockpos_mutableblockpos, blockpos_mutableblockpos1, aquifer, mutableboolean);
++                            }
++                        }
++                    }
++                }
++            }
++        }
++        return flag;
++    }
++
+     protected boolean carveBlock(CarvingContext context, C configuration, ChunkAccess chunk, Function<BlockPos, Holder<Biome>> biomeGetter, CarvingMask mask, BlockPos.MutableBlockPos blockPos, BlockPos.MutableBlockPos helperPos, Aquifer aquifer, MutableBoolean hasGrass) {
+         BlockState blockstate = chunk.getBlockState(blockPos);
+ 

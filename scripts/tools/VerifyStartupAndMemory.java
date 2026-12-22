@@ -2862,6 +2862,12 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                 platM.setAccessible(true);
                 shouldDirectM.setAccessible(true);
 
+                Method reexecM = bootMain.getDeclaredMethod("isWindowsReexecEnabled", String.class);
+                reexecM.setAccessible(true);
+                check(!(Boolean) reexecM.invoke(null, (Object) null), "Windows relaunch must be off by default"); launcherCount++;
+                check(!(Boolean) reexecM.invoke(null, "false"), "windowsReexec=false must disable the relaunch"); launcherCount++;
+                check((Boolean) reexecM.invoke(null, "true"), "windowsReexec=true must enable the relaunch"); launcherCount++;
+
                 // Windows Auto-AOT & direct launch gating (POSIX unchanged; Windows gated by windowsReexec + autoAot + Java 25+ + cp len)
                 check((Boolean) platM.invoke(null, true, false, false, false), "Linux must allow direct exec"); launcherCount++;
                 check((Boolean) platM.invoke(null, false, true, false, false), "macOS must allow direct exec"); launcherCount++;
@@ -2876,6 +2882,46 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                 check(!(Boolean) shouldDirectM.invoke(null, false, false, true, true, true, 21, 8_000), "Windows Java 21 must stay in-process"); launcherCount++;
                 check(!(Boolean) shouldDirectM.invoke(null, false, false, true, true, true, 25, 24_001), "Windows oversized classpath must fall back in-process"); launcherCount++;
             }
+
+            // Chunk packets are mutable, so they may only be shared with players whose pipeline is untouched by plugins.
+            var embedded = new io.netty.channel.embedded.EmbeddedChannel();
+            var sharedConnection = new net.minecraft.network.Connection(net.minecraft.network.protocol.PacketFlow.SERVERBOUND);
+            check(!sharedConnection.pillowHasStockPipeline(), "A connection without a channel must not share packets"); launcherCount++;
+            sharedConnection.channel = embedded;
+            check(sharedConnection.pillowHasStockPipeline(), "An unmodified pipeline must allow packet sharing"); launcherCount++;
+            embedded.pipeline().addLast("plugin", new io.netty.channel.ChannelDuplexHandler());
+            check(!sharedConnection.pillowHasStockPipeline(), "A plugin handler must disable packet sharing"); launcherCount++;
+            embedded.pipeline().remove("plugin");
+            sharedConnection.flushChannel();
+            embedded.write(io.netty.buffer.Unpooled.wrappedBuffer(new byte[]{1}));
+            sharedConnection.flushChannel();
+            check(embedded.outboundMessages().size() == 1, "Data a plugin wrote to the channel must be flushed"); launcherCount++;
+            embedded.finishAndReleaseAll();
+
+            Method ownJvmM = bootMain.getDeclaredMethod("belongsToThisJvm", String.class);
+            ownJvmM.setAccessible(true);
+            for (String arg : new String[]{"-Dcom.sun.management.jmxremote.port=9010", "-Dcom.sun.management.jmxremote", "-javaagent:a.jar",
+                    "-agentlib:jdwp=server=y", "-agentpath:/a.so", "-Xrunjdwp:server=y", "-XX:StartFlightRecording=filename=a.jfr"}) {
+                check((Boolean) ownJvmM.invoke(null, arg), arg + " must prevent a relaunch"); launcherCount++;
+            }
+            check(!(Boolean) ownJvmM.invoke(null, "-Xmx4G"), "Ordinary options must allow a relaunch"); launcherCount++;
+
+            Method envM = bootMain.getDeclaredMethod("withoutEnvironmentOptions", java.util.List.class, java.util.Map.class);
+            envM.setAccessible(true);
+            check(envM.invoke(null, java.util.List.of("-Da=1", "-Db=x y", "-Xmx4G", "-Da=1", "-Xmx2G"),
+                    java.util.Map.of("JAVA_TOOL_OPTIONS", " -Da=1  '-Db=x y' -Dmissing", "_JAVA_OPTIONS", "-Xmx2G", "OTHER", "-Xmx4G"))
+                    .equals(java.util.List.of("-Xmx4G", "-Da=1")), "Options the new JVM reads from its environment must not be passed twice"); launcherCount++;
+            check(envM.invoke(null, java.util.List.of("-Xmx4G"), java.util.Map.of()).equals(java.util.List.of("-Xmx4G")), "Other options must be kept"); launcherCount++;
+
+            Method headroomM = bootMain.getDeclaredMethod("hasAotTrainingHeadroom", long.class, long.class, long.class);
+            headroomM.setAccessible(true);
+            long gib = 1L << 30;
+            check((Boolean) headroomM.invoke(null, 0L, 8 * gib, gib), "Unknown memory must allow AOT training"); launcherCount++;
+            check((Boolean) headroomM.invoke(null, 10 * gib, 8 * gib, gib / 2), "8 GiB heap fits in 10 GiB"); launcherCount++;
+            check(!(Boolean) headroomM.invoke(null, 10 * gib - 1, 8 * gib, gib / 2), "Training needs 2 GiB beyond an 8 GiB heap"); launcherCount++;
+            check(!(Boolean) headroomM.invoke(null, 16 * gib, 8 * gib, 8 * gib), "Training starts with the same initial heap"); launcherCount++;
+            check((Boolean) headroomM.invoke(null, 2 * gib, gib / 2, 0L), "A small heap needs little headroom"); launcherCount++;
+            check(!(Boolean) headroomM.invoke(null, 8 * gib, Long.MAX_VALUE, gib), "An unlimited heap must not overflow"); launcherCount++;
 
             // Fail-closed when diagnostic MXBean is unavailable
             check(!(Boolean) originM.invoke(null, null, "InitialHeapSize"),

@@ -38,6 +38,10 @@ extern void pillow_upscale_trilinear_4x8x4_##sfx( \
         const float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t); \
 extern void pillow_upscale_trilinear_4x8x4_unaligned_y_##sfx( \
         const float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t); \
+extern void pillow_upscale_trilinear_4x8x4_squeeze_##sfx( \
+        const float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, float); \
+extern void pillow_upscale_trilinear_4x8x4_unaligned_y_squeeze_##sfx( \
+        const float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, float); \
 extern void pillow_upscale_bilinear_2d_4x4_##sfx( \
         const float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t); \
 extern void pillow_unary_squeeze_##sfx( \
@@ -48,6 +52,9 @@ extern void pillow_noise_stack_volume_##sfx( \
 extern void pillow_noise_stack_volume_masked_##sfx( \
         float*, const void*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, \
         int32_t, int32_t, int32_t, double, double, float, const int32_t*, const int32_t*, int32_t, int32_t); \
+extern int32_t pillow_lerp_smeared_stacks_##sfx( \
+        float*, const void*, const void*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, \
+        int32_t, int32_t, int32_t, double, double, float, int32_t); \
 extern void pillow_noise_stack_shifted_y0_##sfx( \
         const double*, const double*, float*, int32_t, const void*); \
 extern int32_t pillow_eval_264_aquifer_chunk_##sfx( \
@@ -83,7 +90,36 @@ extern int32_t pillow_fill_sub_section_264_##sfx( \
 extern void pillow_normal_noise_y_slice_d_##sfx( \
         double*, const void*, double, double, int32_t, int32_t, int32_t, double); \
 extern void pillow_blended_noise_y_slice_d_##sfx( \
-        double*, const void*, int32_t, int32_t, int32_t, int32_t, int32_t);
+        double*, const void*, int32_t, int32_t, int32_t, int32_t, int32_t); \
+extern int32_t pillow_light_bfs_drain_v2_##sfx( \
+        int32_t*, int32_t, int32_t*, uint8_t*, int32_t, int32_t*, uint8_t*, int32_t*, \
+        const int32_t*, const uint8_t*, const int32_t*, const uint16_t*, int32_t, \
+        const uint8_t*, const uint8_t*, const uint16_t*, int32_t, int32_t, int32_t, int32_t, int32_t, const int32_t*); \
+extern int32_t pillow_light_sky_self_sources_##sfx( \
+        const int32_t*, const int32_t*, const int32_t*, const int32_t*, const int32_t*, \
+        int32_t, int32_t, int32_t, const uint16_t*, const uint8_t*, const uint8_t*, int32_t, \
+        uint8_t*, int32_t, int32_t*, int32_t, int32_t, int32_t*); \
+extern int32_t pillow_lz4_compress_framed_##sfx( \
+        const uint8_t*, int32_t, uint8_t*, int32_t, int32_t); \
+extern int32_t pillow_ore_place_columns_264_##sfx( \
+        const int32_t*, const int32_t*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, \
+        int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, \
+        uint16_t*, uint16_t*, uint16_t*, uint16_t*, uint16_t*, uint16_t*, uint16_t*, uint16_t*, \
+        const int32_t*, const int8_t*, const uint16_t*, const uint16_t*, const uint8_t*, int32_t, \
+        float, int64_t*, const uint8_t*, uint8_t*, int32_t*, int32_t*); \
+extern int32_t pillow_carve_cave_branch_##sfx( \
+        const double*, const int32_t*, int32_t, int32_t, int32_t, float, double, \
+        int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, \
+        uint64_t*, int32_t, uint64_t*, int32_t*, int32_t*); \
+extern int32_t pillow_apply_carving_overlay_264_##sfx( \
+        uint16_t*, const uint8_t*, int32_t, const uint8_t*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, \
+        const uint64_t*, int32_t, const uint64_t*, const int32_t*, int32_t, int32_t, int32_t, int32_t, \
+        int32_t, int32_t, int32_t, int32_t, int32_t, int64_t, int64_t, \
+        int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, \
+        int32_t*, int32_t*, int32_t*, int32_t*, int8_t*, \
+        const int32_t*, int32_t, int32_t, int32_t, int32_t, \
+        const void*, double, double, const void*, const void*, const void*, const void*, const void*, \
+        const double*, int32_t, int32_t, int32_t*, int32_t*);
 
 PILLOW_DECL_ARCH(avx512)
 PILLOW_DECL_ARCH(avx2)
@@ -223,6 +259,27 @@ PILLOW_API void pillow_upscale_trilinear_4x8x4_unaligned_y(
             minCellOutY, outSizeY, inStrideX, inStrideZ, outStrideX, outStrideZ);
 }
 
+PILLOW_API void pillow_upscale_trilinear_4x8x4_squeeze(
+        const float *in, float *out,
+        int32_t cxCount, int32_t cyCount, int32_t czCount,
+        int32_t inStrideX, int32_t inStrideZ,
+        int32_t outStrideX, int32_t outStrideZ,
+        int32_t hasMul, float mul) {
+    PILLOW_DISPATCH_VOID(pillow_upscale_trilinear_4x8x4_squeeze, in, out, cxCount, cyCount, czCount,
+            inStrideX, inStrideZ, outStrideX, outStrideZ, hasMul, mul);
+}
+
+PILLOW_API void pillow_upscale_trilinear_4x8x4_unaligned_y_squeeze(
+        const float *in, float *out,
+        int32_t cxCount, int32_t cyCount, int32_t czCount,
+        int32_t minCellOutY, int32_t outSizeY,
+        int32_t inStrideX, int32_t inStrideZ,
+        int32_t outStrideX, int32_t outStrideZ,
+        int32_t hasMul, float mul) {
+    PILLOW_DISPATCH_VOID(pillow_upscale_trilinear_4x8x4_unaligned_y_squeeze, in, out, cxCount, cyCount, czCount,
+            minCellOutY, outSizeY, inStrideX, inStrideZ, outStrideX, outStrideZ, hasMul, mul);
+}
+
 PILLOW_API void pillow_upscale_bilinear_2d_4x4(
         const float *in, float *out,
         int32_t cxCount, int32_t czCount,
@@ -257,6 +314,17 @@ PILLOW_API void pillow_noise_stack_volume_masked(
     PILLOW_DISPATCH_VOID(pillow_noise_stack_volume_masked, raw, stackDesc, minBX, stepBX, sizeX,
             minBY, stepBY, sizeY, minBZ, stepBZ, sizeZ, xzScale, yScale, amplitude,
             colActiveCount, colActiveY, xOuter, zeroFirst);
+}
+
+PILLOW_API int32_t pillow_lerp_smeared_stacks(
+        float *alphaOut, const void *firstDesc, const void *secondDesc,
+        int32_t minBX, int32_t stepBX, int32_t sizeX,
+        int32_t minBY, int32_t stepBY, int32_t sizeY,
+        int32_t minBZ, int32_t stepBZ, int32_t sizeZ,
+        double xzScale, double yScale, float amplitude, int32_t xOuter) {
+    PILLOW_DISPATCH_RET(pillow_lerp_smeared_stacks, alphaOut, firstDesc, secondDesc,
+            minBX, stepBX, sizeX, minBY, stepBY, sizeY, minBZ, stepBZ, sizeZ,
+            xzScale, yScale, amplitude, xOuter);
 }
 
 PILLOW_API void pillow_noise_stack_shifted_y0(
@@ -374,6 +442,98 @@ PILLOW_API void pillow_blended_noise_y_slice_d(
     PILLOW_DISPATCH_VOID(pillow_blended_noise_y_slice_d, out, descPtr, blockX, blockZ, y0, yStep, count);
 }
 
+PILLOW_API int32_t pillow_light_bfs_drain_v2(
+        int32_t *queue, int32_t queueCap, int32_t *state, uint8_t *lightSlab, int32_t lightSlabCap,
+        int32_t *slotToSlab, uint8_t *secFill, int32_t *dirtySlots, const int32_t *colTopSec,
+        const uint8_t *secKind, const int32_t *wIdxToFlatSlab, const uint16_t *flatSlab, int32_t flatSlabCap,
+        const uint8_t *dampTable, const uint8_t *emptyShapeTable, const uint16_t *faceMaskTable,
+        int32_t tableLen, int32_t worldSecCount, int32_t lightSecCount, int32_t maxLightHeight,
+        int32_t maxSteps, const int32_t *neighborSkyMinY) {
+    PILLOW_DISPATCH_RET(pillow_light_bfs_drain_v2,
+            queue, queueCap, state, lightSlab, lightSlabCap, slotToSlab, secFill, dirtySlots, colTopSec,
+            secKind, wIdxToFlatSlab, flatSlab, flatSlabCap, dampTable, emptyShapeTable, faceMaskTable,
+            tableLen, worldSecCount, lightSecCount, maxLightHeight, maxSteps, neighborSkyMinY);
+}
+
+PILLOW_API int32_t pillow_light_sky_self_sources(
+        const int32_t *centerH256, const int32_t *northEdge16, const int32_t *southEdge16,
+        const int32_t *westEdge16, const int32_t *eastEdge16,
+        int32_t secMinY, int32_t minLightY, int32_t secAir,
+        const uint16_t *wFlat4096, const uint8_t *dampTable, const uint8_t *emptyShapeTable, int32_t tableLen,
+        uint8_t *lightSlab, int32_t slabBaseOff, int32_t *queue, int32_t queueCap, int32_t qTail, int32_t *outState) {
+    PILLOW_DISPATCH_RET(pillow_light_sky_self_sources,
+            centerH256, northEdge16, southEdge16, westEdge16, eastEdge16,
+            secMinY, minLightY, secAir, wFlat4096, dampTable, emptyShapeTable, tableLen,
+            lightSlab, slabBaseOff, queue, queueCap, qTail, outState);
+}
+
+PILLOW_API int32_t pillow_lz4_compress_framed(
+        const uint8_t *src, int32_t srcLen, uint8_t *dst, int32_t dstOff, int32_t dstCap) {
+    PILLOW_DISPATCH_RET(pillow_lz4_compress_framed, src, srcLen, dst, dstOff, dstCap);
+}
+
+PILLOW_API int32_t pillow_ore_place_columns_264(
+        const int32_t *minYCol, const int32_t *maxYCol,
+        int32_t xStart, int32_t zStart, int32_t sizeXZ,
+        int32_t minRelX, int32_t maxRelX, int32_t minRelZ, int32_t maxRelZ,
+        int32_t baseSecX, int32_t baseSecY, int32_t baseSecZ,
+        int32_t secSpanX, int32_t secSpanY, int32_t secSpanZ,
+        uint16_t *sec0, uint16_t *sec1, uint16_t *sec2, uint16_t *sec3,
+        uint16_t *sec4, uint16_t *sec5, uint16_t *sec6, uint16_t *sec7,
+        const int32_t *singleSids, const int8_t *secAirState,
+        const uint16_t *targetSids, const uint16_t *replSids, const uint8_t *matchIndices, int32_t matchCount,
+        float discardChance, int64_t *rngState, const uint8_t *airTable,
+        uint8_t *outUsedOrder, int32_t *outUsedCount, int32_t *outStatus) {
+    PILLOW_DISPATCH_RET(pillow_ore_place_columns_264,
+            minYCol, maxYCol, xStart, zStart, sizeXZ, minRelX, maxRelX, minRelZ, maxRelZ,
+            baseSecX, baseSecY, baseSecZ, secSpanX, secSpanY, secSpanZ,
+            sec0, sec1, sec2, sec3, sec4, sec5, sec6, sec7,
+            singleSids, secAirState, targetSids, replSids, matchIndices, matchCount,
+            discardChance, rngState, airTable, outUsedOrder, outUsedCount, outStatus);
+}
+
+PILLOW_API int32_t pillow_carve_cave_branch(
+        const double *coords, const int32_t *stepIndices, int32_t count, int32_t mode,
+        int32_t dist, float thickness, double branchFloorLevel,
+        int32_t chunkX, int32_t chunkZ, int32_t maskMinY, int32_t maskMaxY, int32_t maskHeight, int32_t maskMinSecY,
+        uint64_t *maskWords, int32_t maskWordsLen, uint64_t *carvedColumns, int32_t *carvedSectionBits, int32_t *outMeta) {
+    PILLOW_DISPATCH_RET(pillow_carve_cave_branch,
+            coords, stepIndices, count, mode, dist, thickness, branchFloorLevel,
+            chunkX, chunkZ, maskMinY, maskMaxY, maskHeight, maskMinSecY,
+            maskWords, maskWordsLen, carvedColumns, carvedSectionBits, outMeta);
+}
+
+PILLOW_API int32_t pillow_apply_carving_overlay_264(
+        uint16_t *flat, const uint8_t *plainSolidTable, int32_t plainTableLen,
+        const uint8_t *nativeBlocks, int32_t nativeSizeY, int32_t secRelY, int32_t secBot,
+        int32_t chunkMinX, int32_t chunkMinZ, int32_t uncarvableSid,
+        const uint64_t *maskWords, int32_t maskWordsLen, const uint64_t *carvedColumns, const int32_t *carvedSectionBits,
+        int32_t maskMinY, int32_t maskHeight, int32_t maskMinSecY, int32_t secY,
+        int32_t skipSamplingAboveY, int32_t lavaBoundary, int32_t lavaFluidLevel,
+        int32_t globalFluidLevel, int32_t globalFluidKind, int64_t rngSeedLo, int64_t rngSeedHi,
+        int32_t minGridX, int32_t minGridY, int32_t minGridZ,
+        int32_t gridSizeX, int32_t gridSizeY, int32_t gridSizeZ,
+        int32_t *aquiferLocX, int32_t *aquiferLocY, int32_t *aquiferLocZ,
+        int32_t *aquiferFluidLevel, int8_t *aquiferFluidKind,
+        const int32_t *surfaceLevelGrid, int32_t surfMinQX, int32_t surfMinQZ, int32_t surfSizeX, int32_t surfSizeZ,
+        const void *barrierStackPtr, double barrierXzScale, double barrierYScale,
+        const void *floodedStackPtr, const void *spreadStackPtr, const void *lavaStackPtr,
+        const void *shiftStackPtr, const void *erosionStackPtr,
+        const double *fluidScales8, int32_t wayBelowMinY, int32_t exclMode,
+        int32_t *outFluidIdx, int32_t *outState) {
+    PILLOW_DISPATCH_RET(pillow_apply_carving_overlay_264,
+            flat, plainSolidTable, plainTableLen, nativeBlocks, nativeSizeY, secRelY, secBot,
+            chunkMinX, chunkMinZ, uncarvableSid,
+            maskWords, maskWordsLen, carvedColumns, carvedSectionBits, maskMinY, maskHeight, maskMinSecY, secY,
+            skipSamplingAboveY, lavaBoundary, lavaFluidLevel, globalFluidLevel, globalFluidKind, rngSeedLo, rngSeedHi,
+            minGridX, minGridY, minGridZ, gridSizeX, gridSizeY, gridSizeZ,
+            aquiferLocX, aquiferLocY, aquiferLocZ, aquiferFluidLevel, aquiferFluidKind,
+            surfaceLevelGrid, surfMinQX, surfMinQZ, surfSizeX, surfSizeZ,
+            barrierStackPtr, barrierXzScale, barrierYScale,
+            floodedStackPtr, spreadStackPtr, lavaStackPtr, shiftStackPtr, erosionStackPtr,
+            fluidScales8, wayBelowMinY, exclMode, outFluidIdx, outState);
+}
+
 #elif defined(__aarch64__) || defined(_M_ARM64)
 
 #define PILLOW_USE_NEON 1
@@ -456,6 +616,27 @@ PILLOW_API void pillow_upscale_trilinear_4x8x4_unaligned_y(
             minCellOutY, outSizeY, inStrideX, inStrideZ, outStrideX, outStrideZ);
 }
 
+PILLOW_API void pillow_upscale_trilinear_4x8x4_squeeze(
+        const float *in, float *out,
+        int32_t cxCount, int32_t cyCount, int32_t czCount,
+        int32_t inStrideX, int32_t inStrideZ,
+        int32_t outStrideX, int32_t outStrideZ,
+        int32_t hasMul, float mul) {
+    pillow_upscale_trilinear_4x8x4_squeeze_neon(in, out, cxCount, cyCount, czCount,
+            inStrideX, inStrideZ, outStrideX, outStrideZ, hasMul, mul);
+}
+
+PILLOW_API void pillow_upscale_trilinear_4x8x4_unaligned_y_squeeze(
+        const float *in, float *out,
+        int32_t cxCount, int32_t cyCount, int32_t czCount,
+        int32_t minCellOutY, int32_t outSizeY,
+        int32_t inStrideX, int32_t inStrideZ,
+        int32_t outStrideX, int32_t outStrideZ,
+        int32_t hasMul, float mul) {
+    pillow_upscale_trilinear_4x8x4_unaligned_y_squeeze_neon(in, out, cxCount, cyCount, czCount,
+            minCellOutY, outSizeY, inStrideX, inStrideZ, outStrideX, outStrideZ, hasMul, mul);
+}
+
 PILLOW_API void pillow_upscale_bilinear_2d_4x4(
         const float *in, float *out,
         int32_t cxCount, int32_t czCount,
@@ -490,6 +671,17 @@ PILLOW_API void pillow_noise_stack_volume_masked(
     pillow_noise_stack_volume_masked_neon(raw, stackDesc, minBX, stepBX, sizeX,
             minBY, stepBY, sizeY, minBZ, stepBZ, sizeZ, xzScale, yScale, amplitude,
             colActiveCount, colActiveY, xOuter, zeroFirst);
+}
+
+PILLOW_API int32_t pillow_lerp_smeared_stacks(
+        float *alphaOut, const void *firstDesc, const void *secondDesc,
+        int32_t minBX, int32_t stepBX, int32_t sizeX,
+        int32_t minBY, int32_t stepBY, int32_t sizeY,
+        int32_t minBZ, int32_t stepBZ, int32_t sizeZ,
+        double xzScale, double yScale, float amplitude, int32_t xOuter) {
+    return pillow_lerp_smeared_stacks_neon(alphaOut, firstDesc, secondDesc,
+            minBX, stepBX, sizeX, minBY, stepBY, sizeY, minBZ, stepBZ, sizeZ,
+            xzScale, yScale, amplitude, xOuter);
 }
 
 PILLOW_API void pillow_noise_stack_shifted_y0(
@@ -605,6 +797,98 @@ PILLOW_API void pillow_blended_noise_y_slice_d(
         double *out, const void *descPtr, int32_t blockX, int32_t blockZ,
         int32_t y0, int32_t yStep, int32_t count) {
     pillow_blended_noise_y_slice_d_neon(out, descPtr, blockX, blockZ, y0, yStep, count);
+}
+
+PILLOW_API int32_t pillow_light_bfs_drain_v2(
+        int32_t *queue, int32_t queueCap, int32_t *state, uint8_t *lightSlab, int32_t lightSlabCap,
+        int32_t *slotToSlab, uint8_t *secFill, int32_t *dirtySlots, const int32_t *colTopSec,
+        const uint8_t *secKind, const int32_t *wIdxToFlatSlab, const uint16_t *flatSlab, int32_t flatSlabCap,
+        const uint8_t *dampTable, const uint8_t *emptyShapeTable, const uint16_t *faceMaskTable,
+        int32_t tableLen, int32_t worldSecCount, int32_t lightSecCount, int32_t maxLightHeight,
+        int32_t maxSteps, const int32_t *neighborSkyMinY) {
+    return pillow_light_bfs_drain_v2_neon(
+            queue, queueCap, state, lightSlab, lightSlabCap, slotToSlab, secFill, dirtySlots, colTopSec,
+            secKind, wIdxToFlatSlab, flatSlab, flatSlabCap, dampTable, emptyShapeTable, faceMaskTable,
+            tableLen, worldSecCount, lightSecCount, maxLightHeight, maxSteps, neighborSkyMinY);
+}
+
+PILLOW_API int32_t pillow_light_sky_self_sources(
+        const int32_t *centerH256, const int32_t *northEdge16, const int32_t *southEdge16,
+        const int32_t *westEdge16, const int32_t *eastEdge16,
+        int32_t secMinY, int32_t minLightY, int32_t secAir,
+        const uint16_t *wFlat4096, const uint8_t *dampTable, const uint8_t *emptyShapeTable, int32_t tableLen,
+        uint8_t *lightSlab, int32_t slabBaseOff, int32_t *queue, int32_t queueCap, int32_t qTail, int32_t *outState) {
+    return pillow_light_sky_self_sources_neon(
+            centerH256, northEdge16, southEdge16, westEdge16, eastEdge16,
+            secMinY, minLightY, secAir, wFlat4096, dampTable, emptyShapeTable, tableLen,
+            lightSlab, slabBaseOff, queue, queueCap, qTail, outState);
+}
+
+PILLOW_API int32_t pillow_lz4_compress_framed(
+        const uint8_t *src, int32_t srcLen, uint8_t *dst, int32_t dstOff, int32_t dstCap) {
+    return pillow_lz4_compress_framed_neon(src, srcLen, dst, dstOff, dstCap);
+}
+
+PILLOW_API int32_t pillow_ore_place_columns_264(
+        const int32_t *minYCol, const int32_t *maxYCol,
+        int32_t xStart, int32_t zStart, int32_t sizeXZ,
+        int32_t minRelX, int32_t maxRelX, int32_t minRelZ, int32_t maxRelZ,
+        int32_t baseSecX, int32_t baseSecY, int32_t baseSecZ,
+        int32_t secSpanX, int32_t secSpanY, int32_t secSpanZ,
+        uint16_t *sec0, uint16_t *sec1, uint16_t *sec2, uint16_t *sec3,
+        uint16_t *sec4, uint16_t *sec5, uint16_t *sec6, uint16_t *sec7,
+        const int32_t *singleSids, const int8_t *secAirState,
+        const uint16_t *targetSids, const uint16_t *replSids, const uint8_t *matchIndices, int32_t matchCount,
+        float discardChance, int64_t *rngState, const uint8_t *airTable,
+        uint8_t *outUsedOrder, int32_t *outUsedCount, int32_t *outStatus) {
+    return pillow_ore_place_columns_264_neon(
+            minYCol, maxYCol, xStart, zStart, sizeXZ, minRelX, maxRelX, minRelZ, maxRelZ,
+            baseSecX, baseSecY, baseSecZ, secSpanX, secSpanY, secSpanZ,
+            sec0, sec1, sec2, sec3, sec4, sec5, sec6, sec7,
+            singleSids, secAirState, targetSids, replSids, matchIndices, matchCount,
+            discardChance, rngState, airTable, outUsedOrder, outUsedCount, outStatus);
+}
+
+PILLOW_API int32_t pillow_carve_cave_branch(
+        const double *coords, const int32_t *stepIndices, int32_t count, int32_t mode,
+        int32_t dist, float thickness, double branchFloorLevel,
+        int32_t chunkX, int32_t chunkZ, int32_t maskMinY, int32_t maskMaxY, int32_t maskHeight, int32_t maskMinSecY,
+        uint64_t *maskWords, int32_t maskWordsLen, uint64_t *carvedColumns, int32_t *carvedSectionBits, int32_t *outMeta) {
+    return pillow_carve_cave_branch_neon(
+            coords, stepIndices, count, mode, dist, thickness, branchFloorLevel,
+            chunkX, chunkZ, maskMinY, maskMaxY, maskHeight, maskMinSecY,
+            maskWords, maskWordsLen, carvedColumns, carvedSectionBits, outMeta);
+}
+
+PILLOW_API int32_t pillow_apply_carving_overlay_264(
+        uint16_t *flat, const uint8_t *plainSolidTable, int32_t plainTableLen,
+        const uint8_t *nativeBlocks, int32_t nativeSizeY, int32_t secRelY, int32_t secBot,
+        int32_t chunkMinX, int32_t chunkMinZ, int32_t uncarvableSid,
+        const uint64_t *maskWords, int32_t maskWordsLen, const uint64_t *carvedColumns, const int32_t *carvedSectionBits,
+        int32_t maskMinY, int32_t maskHeight, int32_t maskMinSecY, int32_t secY,
+        int32_t skipSamplingAboveY, int32_t lavaBoundary, int32_t lavaFluidLevel,
+        int32_t globalFluidLevel, int32_t globalFluidKind, int64_t rngSeedLo, int64_t rngSeedHi,
+        int32_t minGridX, int32_t minGridY, int32_t minGridZ,
+        int32_t gridSizeX, int32_t gridSizeY, int32_t gridSizeZ,
+        int32_t *aquiferLocX, int32_t *aquiferLocY, int32_t *aquiferLocZ,
+        int32_t *aquiferFluidLevel, int8_t *aquiferFluidKind,
+        const int32_t *surfaceLevelGrid, int32_t surfMinQX, int32_t surfMinQZ, int32_t surfSizeX, int32_t surfSizeZ,
+        const void *barrierStackPtr, double barrierXzScale, double barrierYScale,
+        const void *floodedStackPtr, const void *spreadStackPtr, const void *lavaStackPtr,
+        const void *shiftStackPtr, const void *erosionStackPtr,
+        const double *fluidScales8, int32_t wayBelowMinY, int32_t exclMode,
+        int32_t *outFluidIdx, int32_t *outState) {
+    return pillow_apply_carving_overlay_264_neon(
+            flat, plainSolidTable, plainTableLen, nativeBlocks, nativeSizeY, secRelY, secBot,
+            chunkMinX, chunkMinZ, uncarvableSid,
+            maskWords, maskWordsLen, carvedColumns, carvedSectionBits, maskMinY, maskHeight, maskMinSecY, secY,
+            skipSamplingAboveY, lavaBoundary, lavaFluidLevel, globalFluidLevel, globalFluidKind, rngSeedLo, rngSeedHi,
+            minGridX, minGridY, minGridZ, gridSizeX, gridSizeY, gridSizeZ,
+            aquiferLocX, aquiferLocY, aquiferLocZ, aquiferFluidLevel, aquiferFluidKind,
+            surfaceLevelGrid, surfMinQX, surfMinQZ, surfSizeX, surfSizeZ,
+            barrierStackPtr, barrierXzScale, barrierYScale,
+            floodedStackPtr, spreadStackPtr, lavaStackPtr, shiftStackPtr, erosionStackPtr,
+            fluidScales8, wayBelowMinY, exclMode, outFluidIdx, outState);
 }
 
 #else

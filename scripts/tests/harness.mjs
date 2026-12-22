@@ -77,7 +77,10 @@ export function requireLine(output, pattern) {
 }
 
 // Limit the lifetime of every process. Reject Java errors even when Bukkit exits normally.
-export function run(cwd, cmd, args, { seconds = 120, line, close, log = 'output.log', env = {} } = {}) {
+// What the server logs while it sets a damaged record aside. Tests that damage records allow only these errors.
+export const SALVAGE_ERRORS = /ERROR\]: (Unreadable data in \S+\. The original file was copied to |External record for chunk \[[-\d, ]+\] was copied to |Region file \S+ is truncated |Discarding unreadable (chunk|entities|poi) record for chunk \[|Error reading chunk \[[-\d, ]+\] data from disk|Failed to load (entity )?chunk \[?-?\d+, ?-?\d+)/;
+
+export function run(cwd, cmd, args, { seconds = 120, line, close, log = 'output.log', env = {}, allowErrorPattern } = {}) {
   dir(cwd);
   const path = join(cwd, log);
   appendFileSync(path, JSON.stringify([cmd, ...args]) + '\n');
@@ -111,7 +114,7 @@ export function run(cwd, cmd, args, { seconds = 120, line, close, log = 'output.
         const text = value.replace(/\x1b\[[0-9;]*m/g, '');
         appendFileSync(path, text + '\n');
         output += text + '\n';
-        if (/\/(ERROR|SEVERE|FATAL)\]|Exception in thread |\bOutOfMemoryError\b|AssertionError:|generated an exception|\[PillowMC\].* failed/i.test(text)) {
+        if (/\/(ERROR|SEVERE|FATAL)\]|Exception in thread |\bOutOfMemoryError\b|AssertionError:|generated an exception|\[PillowMC\].* failed/i.test(text) && !allowErrorPattern?.test(text)) {
           fail(new Error(text));
         }
         if (!failure && line) {

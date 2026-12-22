@@ -1457,6 +1457,7 @@ public class PillowCommand extends Command {
         }
 
         void start() {
+            net.minecraft.util.PillowMemoryGovernor.onPregenStarted();
             this.startNs = System.nanoTime();
             this.lastLogNs = this.startNs;
             String msg = String.format(Locale.ROOT,
@@ -1760,19 +1761,50 @@ public class PillowCommand extends Command {
             return this.finalWallSec;
         }
 
-        private record Tile(int minX, int minZ, int maxX, int maxZ) {
+        private static final class Tile {
+            final int minX, minZ, maxX, maxZ;
+            private ChunkPos[] cachedPositions;
+
+            Tile(int minX, int minZ, int maxX, int maxZ) {
+                this.minX = minX;
+                this.minZ = minZ;
+                this.maxX = maxX;
+                this.maxZ = maxZ;
+            }
+
             int size() {
                 return (maxX - minX + 1) * (maxZ - minZ + 1);
             }
 
             void setTickets(ServerChunkCache cache, boolean add) {
-                for (int z = minZ; z <= maxZ; ++z) {
-                    for (int x = minX; x <= maxX; ++x) {
-                        ChunkPos pos = new ChunkPos(x, z);
-                        if (add) cache.addTicketWithRadius(PREGEN, pos, 0);
-                        else cache.removeTicketWithRadius(PREGEN, pos, 0);
+                ChunkPos[] arr = this.cachedPositions;
+                if (arr == null) {
+                    arr = new ChunkPos[size()];
+                    int idx = 0;
+                    for (int z = minZ; z <= maxZ; ++z) {
+                        for (int x = minX; x <= maxX; ++x) {
+                            arr[idx++] = new ChunkPos(x, z);
+                        }
+                    }
+                    if (add) {
+                        this.cachedPositions = arr;
                     }
                 }
+                if (add) {
+                    for (int i = 0; i < arr.length; ++i) {
+                        cache.addTicketWithRadius(PREGEN, arr[i], 0);
+                    }
+                } else {
+                    for (int i = 0; i < arr.length; ++i) {
+                        cache.removeTicketWithRadius(PREGEN, arr[i], 0);
+                    }
+                    this.cachedPositions = null;
+                }
+            }
+
+            @Override
+            public String toString() {
+                return "Tile[minX=" + minX + ", minZ=" + minZ + ", maxX=" + maxX + ", maxZ=" + maxZ + "]";
             }
 
             CompletableFuture<Void> awaitFull(ServerChunkCache cache) {

@@ -86,6 +86,7 @@ public final class VerifyLightingConcurrencyAudit implements LightChunkGetter {
             test.publication();
             test.scratch();
             occlusion();
+            voidColumns();
             trampoline();
             hybridExecutor();
             shutdown();
@@ -504,6 +505,51 @@ public final class VerifyLightingConcurrencyAudit implements LightChunkGetter {
             pairs[slot] = pair;
         }
         throw new AssertionError("no conflicting partial faces");
+    }
+
+    /** Native sky sources against a plain loop, including columns open to the void, whose height is Integer.MIN_VALUE. */
+    private static void voidColumns() {
+        if (!net.minecraft.util.PillowNativeSimd.hasLightSkySelfSources()) return;
+        var random = new java.util.Random(5);
+        byte[] damp = new byte[1], empty = {1};
+        long start = System.nanoTime();
+        for (int run = 0; run < 400; ++run) {
+            int secMinY = -64 + 16 * random.nextInt(3);
+            int voids = run == 0 ? 100 : random.nextInt(101);
+            int[][] heights = {new int[256], new int[16], new int[16], new int[16], new int[16]}; // center, N, S, W, E
+            for (int[] part : heights) {
+                for (int i = 0; i < part.length; ++i) part[i] = random.nextInt(100) < voids ? Integer.MIN_VALUE : -64 + random.nextInt(60);
+            }
+            int[] center = heights[0];
+            byte[] expected = new byte[4096];
+            int queued = 0;
+            boolean any = false, below = false;
+            for (int z = 0; z < 16; ++z) {
+                for (int x = 0; x < 16; ++x) {
+                    int height = center[z << 4 | x];
+                    any |= height <= secMinY + 15;
+                    below |= height < secMinY;
+                    int n = z == 0 ? heights[1][x] : center[(z - 1) << 4 | x], s = z == 15 ? heights[2][x] : center[(z + 1) << 4 | x];
+                    int w = x == 0 ? heights[3][z] : center[z << 4 | x - 1], e = x == 15 ? heights[4][z] : center[z << 4 | x + 1];
+                    for (int y = secMinY + 15; y >= Math.max(secMinY, height); --y) {
+                        expected[(y & 15) << 8 | z << 4 | x] = 15;
+                        if (y == height || y < n || y < s || y < w || y < e) ++queued;
+                    }
+                }
+            }
+            byte[] light = new byte[4096];
+            int[] queue = new int[8192], state = new int[3];
+            var heap = new java.lang.foreign.MemorySegment[5];
+            for (int i = 0; i < 5; ++i) heap[i] = java.lang.foreign.MemorySegment.ofArray(heights[i]);
+            int result = net.minecraft.util.PillowNativeSimd.lightSkySelfSourcesSegments(center, heap[0], heights[1], heap[1], heights[2], heap[2],
+                    heights[3], heap[3], heights[4], heap[4], secMinY, -80, true, null, java.lang.foreign.MemorySegment.NULL,
+                    damp, java.lang.foreign.MemorySegment.ofArray(damp), empty, java.lang.foreign.MemorySegment.ofArray(empty),
+                    light, java.lang.foreign.MemorySegment.ofArray(light), 0, queue, java.lang.foreign.MemorySegment.ofArray(queue), 0,
+                    state, java.lang.foreign.MemorySegment.ofArray(state));
+            check(result == 0 && java.util.Arrays.equals(light, expected) && state[0] == queued, "native sky sources differ in run " + run);
+            check((state[1] != 0) == any && (state[2] != 0) == (any && below), "native sky source state differs in run " + run);
+        }
+        check(System.nanoTime() - start < 10_000_000_000L, "native sky sources are too slow for columns open to the void");
     }
 
     private static void trampoline() {

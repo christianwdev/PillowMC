@@ -22,17 +22,28 @@ public final class FlatBlockStateIndex {
     private static final byte[] lightDamp = new byte[TABLE_SIZE];
     private static final byte[] lightEmission = new byte[TABLE_SIZE];
     private static final boolean[] emptyShape = new boolean[TABLE_SIZE];
+    private static final byte[] emptyShapeBytes = new byte[TABLE_SIZE];
     // Bits 0..5: face occlusion shape is non-empty for Direction.values()[d]
     // Bits 6..11: face occlusion shape is full unit square (faceShapeOccludes(face, empty) == true)
     private static final short[] faceOcclusionMask = new short[TABLE_SIZE];
     // !isAir && !isRandomlyTicking && getFluidState().isEmpty()
     private static final boolean[] plainSolid = new boolean[TABLE_SIZE];
+    private static final byte[] plainSolidBytes = new byte[TABLE_SIZE];
     private static final boolean[] air = new boolean[TABLE_SIZE];
+    private static final byte[] airBytes = new byte[TABLE_SIZE];
+    // PillowMC Wave 14C: dense 0..255 slot IDs for the first 256 registered block states (enables exact O(1) 256-bit membership bitsets in FlatPalette)
+    private static final short[] hotSlot = new short[TABLE_SIZE];
+    private static int hotSlotCount = 0;
+    private static final int[] registeredIds = new int[TABLE_SIZE];
+    private static volatile int registeredCount = 0;
+    private static volatile int maxRegisteredId = -1;
     // Incremented atomically whenever Holder.Reference.bindTags updates tag sets (automatic reload-safe invalidation)
     private static final java.util.concurrent.atomic.AtomicInteger TAG_EPOCH = new java.util.concurrent.atomic.AtomicInteger(1);
 
     static {
+        java.util.Arrays.fill(hotSlot, (short) -1);
         air[0] = true;
+        airBytes[0] = 1;
     }
 
     private FlatBlockStateIndex() {}
@@ -73,6 +84,10 @@ public final class FlatBlockStateIndex {
         return emptyShape;
     }
 
+    public static byte[] emptyShapeByteTable() {
+        return emptyShapeBytes;
+    }
+
     public static short[] faceOcclusionMaskTable() {
         return faceOcclusionMask;
     }
@@ -81,8 +96,32 @@ public final class FlatBlockStateIndex {
         return plainSolid;
     }
 
+    public static byte[] plainSolidByteTable() {
+        return plainSolidBytes;
+    }
+
     public static boolean[] airTable() {
         return air;
+    }
+
+    public static byte[] airByteTable() {
+        return airBytes;
+    }
+
+    public static short[] hotSlotTable() {
+        return hotSlot;
+    }
+
+    public static int registeredCount() {
+        return registeredCount;
+    }
+
+    public static int[] registeredIdsTable() {
+        return registeredIds;
+    }
+
+    public static int maxRegisteredId() {
+        return maxRegisteredId;
     }
 
     private static synchronized int registerSlow(BlockState state) {
@@ -100,6 +139,7 @@ public final class FlatBlockStateIndex {
         lightEmission[id] = (byte) state.getLightEmission();
         boolean isEmpty = !state.canOcclude() || !state.useShapeForLightOcclusion();
         emptyShape[id] = isEmpty;
+        emptyShapeBytes[id] = isEmpty ? (byte) 1 : (byte) 0;
         int mask = 0;
         if (!isEmpty) {
             VoxelShape empty = Shapes.empty();
@@ -116,8 +156,20 @@ public final class FlatBlockStateIndex {
         faceOcclusionMask[id] = (short) mask;
         boolean isAir = state.isAir();
         air[id] = isAir;
-        plainSolid[id] = !isAir && !state.isRandomlyTicking() && state.getFluidState().isEmpty();
+        airBytes[id] = isAir ? (byte) 1 : (byte) 0;
+        boolean ps = !isAir && !state.isRandomlyTicking() && state.getFluidState().isEmpty();
+        plainSolid[id] = ps;
+        plainSolidBytes[id] = ps ? (byte) 1 : (byte) 0;
+        if (hotSlot[id] < 0 && hotSlotCount < 256) {
+            hotSlot[id] = (short) (hotSlotCount++);
+        }
         state.pillowStateId = id;
+        if (id > maxRegisteredId) {
+            maxRegisteredId = id;
+        }
+        int curCount = registeredCount;
+        registeredIds[curCount] = id;
+        registeredCount = curCount + 1;
         return id;
     }
 }

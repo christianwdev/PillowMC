@@ -11,6 +11,9 @@
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 static inline int32_t floor_div_i64_to_i32(int64_t a, int32_t b) {
     int64_t q = a / b;
@@ -246,6 +249,23 @@ static inline uint64_t safe_pal_idx(const uint8_t *index, uint32_t indexLen, uin
     return (uint32_t) sid < indexLen ? ((uint64_t) index[sid] & mask) : 0ULL;
 }
 
+static inline int32_t flat_all_equal_u16(const uint16_t *p, int32_t count) {
+    const uint16_t s0 = p[0];
+    const uint64_t rep = (uint64_t) s0 * UINT64_C(0x0001000100010001);
+    int32_t i = 0;
+    uint64_t diff = UINT64_C(0);
+    for (; i + 4 <= count; i += 4) {
+        uint64_t v;
+        memcpy(&v, p + i, 8);
+        diff |= (v ^ rep);
+    }
+    if (diff != UINT64_C(0)) return 0;
+    for (; i < count; ++i) {
+        if (p[i] != s0) return 0;
+    }
+    return 1;
+}
+
 PILLOW_API int32_t pillow_pack_flat_cells(
         const uint16_t *flatIds,
         const uint8_t *index,
@@ -254,6 +274,188 @@ PILLOW_API int32_t pillow_pack_flat_cells(
         int32_t memBits) {
     if (indexLen <= 0) return -1;
     const uint32_t idxLen = (uint32_t) indexLen;
+
+    /* Wave 14A: Fast zero-bounds-check + uniform-word shortcut (~70% of chunk section words are uniform!) */
+    if (idxLen >= 65536u) {
+        if (memBits == 1) {
+            for (int32_t w = 0, i = 0; w < 64; ++w, i += 64) {
+                if (flat_all_equal_u16(flatIds + i, 64)) {
+                    rawLongs[w] = (index[flatIds[i]] & 1u) ? ~UINT64_C(0) : UINT64_C(0);
+                    continue;
+                }
+                uint64_t v = UINT64_C(0);
+                for (int32_t k = 0; k < 64; ++k) {
+                    v |= ((uint64_t) (index[flatIds[i + k]] & 1u)) << k;
+                }
+                rawLongs[w] = v;
+            }
+            return 64;
+        }
+        if (memBits == 2) {
+            for (int32_t w = 0, i = 0; w < 128; ++w, i += 32) {
+                if (flat_all_equal_u16(flatIds + i, 32)) {
+                    rawLongs[w] = (uint64_t) (index[flatIds[i]] & 3u) * UINT64_C(0x5555555555555555);
+                    continue;
+                }
+                uint64_t v = UINT64_C(0);
+                for (int32_t k = 0; k < 32; ++k) {
+                    v |= ((uint64_t) (index[flatIds[i + k]] & 3u)) << (k << 1);
+                }
+                rawLongs[w] = v;
+            }
+            return 128;
+        }
+        if (memBits == 3) {
+            int32_t i = 0;
+            for (int32_t w = 0; w < 195; ++w, i += 21) {
+                if (flat_all_equal_u16(flatIds + i, 21)) {
+                    rawLongs[w] = (uint64_t) (index[flatIds[i]] & 7u) * UINT64_C(0x1249249249249249);
+                    continue;
+                }
+                uint64_t v = UINT64_C(0);
+                for (int32_t k = 0; k < 21; ++k) {
+                    v |= ((uint64_t) (index[flatIds[i + k]] & 7u)) << (k * 3);
+                }
+                rawLongs[w] = v;
+            }
+            rawLongs[195] = (uint64_t) (index[flatIds[4095]] & 7u);
+            return 196;
+        }
+        if (memBits == 4) {
+            for (int32_t w = 0, i = 0; w < 256; ++w, i += 16) {
+                if (flat_all_equal_u16(flatIds + i, 16)) {
+                    rawLongs[w] = (uint64_t) (index[flatIds[i]] & 15u) * UINT64_C(0x1111111111111111);
+                    continue;
+                }
+                rawLongs[w] =
+                        ((uint64_t) (index[flatIds[i]] & 15u))
+                      | (((uint64_t) (index[flatIds[i + 1]] & 15u)) << 4)
+                      | (((uint64_t) (index[flatIds[i + 2]] & 15u)) << 8)
+                      | (((uint64_t) (index[flatIds[i + 3]] & 15u)) << 12)
+                      | (((uint64_t) (index[flatIds[i + 4]] & 15u)) << 16)
+                      | (((uint64_t) (index[flatIds[i + 5]] & 15u)) << 20)
+                      | (((uint64_t) (index[flatIds[i + 6]] & 15u)) << 24)
+                      | (((uint64_t) (index[flatIds[i + 7]] & 15u)) << 28)
+                      | (((uint64_t) (index[flatIds[i + 8]] & 15u)) << 32)
+                      | (((uint64_t) (index[flatIds[i + 9]] & 15u)) << 36)
+                      | (((uint64_t) (index[flatIds[i + 10]] & 15u)) << 40)
+                      | (((uint64_t) (index[flatIds[i + 11]] & 15u)) << 44)
+                      | (((uint64_t) (index[flatIds[i + 12]] & 15u)) << 48)
+                      | (((uint64_t) (index[flatIds[i + 13]] & 15u)) << 52)
+                      | (((uint64_t) (index[flatIds[i + 14]] & 15u)) << 56)
+                      | (((uint64_t) (index[flatIds[i + 15]] & 15u)) << 60);
+            }
+            return 256;
+        }
+        if (memBits == 5) {
+            int32_t i = 0;
+            for (int32_t w = 0; w < 341; ++w, i += 12) {
+                if (flat_all_equal_u16(flatIds + i, 12)) {
+                    rawLongs[w] = (uint64_t) (index[flatIds[i]] & 31u) * UINT64_C(0x0084210842108421);
+                    continue;
+                }
+                rawLongs[w] =
+                        ((uint64_t) (index[flatIds[i]] & 31u))
+                      | (((uint64_t) (index[flatIds[i + 1]] & 31u)) << 5)
+                      | (((uint64_t) (index[flatIds[i + 2]] & 31u)) << 10)
+                      | (((uint64_t) (index[flatIds[i + 3]] & 31u)) << 15)
+                      | (((uint64_t) (index[flatIds[i + 4]] & 31u)) << 20)
+                      | (((uint64_t) (index[flatIds[i + 5]] & 31u)) << 25)
+                      | (((uint64_t) (index[flatIds[i + 6]] & 31u)) << 30)
+                      | (((uint64_t) (index[flatIds[i + 7]] & 31u)) << 35)
+                      | (((uint64_t) (index[flatIds[i + 8]] & 31u)) << 40)
+                      | (((uint64_t) (index[flatIds[i + 9]] & 31u)) << 45)
+                      | (((uint64_t) (index[flatIds[i + 10]] & 31u)) << 50)
+                      | (((uint64_t) (index[flatIds[i + 11]] & 31u)) << 55);
+            }
+            rawLongs[341] =
+                    ((uint64_t) (index[flatIds[4092]] & 31u))
+                  | (((uint64_t) (index[flatIds[4093]] & 31u)) << 5)
+                  | (((uint64_t) (index[flatIds[4094]] & 31u)) << 10)
+                  | (((uint64_t) (index[flatIds[4095]] & 31u)) << 15);
+            return 342;
+        }
+        if (memBits == 6) {
+            int32_t i = 0;
+            for (int32_t w = 0; w < 409; ++w, i += 10) {
+                if (flat_all_equal_u16(flatIds + i, 10)) {
+                    rawLongs[w] = (uint64_t) (index[flatIds[i]] & 63u) * UINT64_C(0x0041041041041041);
+                    continue;
+                }
+                rawLongs[w] =
+                        ((uint64_t) (index[flatIds[i]] & 63u))
+                      | (((uint64_t) (index[flatIds[i + 1]] & 63u)) << 6)
+                      | (((uint64_t) (index[flatIds[i + 2]] & 63u)) << 12)
+                      | (((uint64_t) (index[flatIds[i + 3]] & 63u)) << 18)
+                      | (((uint64_t) (index[flatIds[i + 4]] & 63u)) << 24)
+                      | (((uint64_t) (index[flatIds[i + 5]] & 63u)) << 30)
+                      | (((uint64_t) (index[flatIds[i + 6]] & 63u)) << 36)
+                      | (((uint64_t) (index[flatIds[i + 7]] & 63u)) << 42)
+                      | (((uint64_t) (index[flatIds[i + 8]] & 63u)) << 48)
+                      | (((uint64_t) (index[flatIds[i + 9]] & 63u)) << 54);
+            }
+            rawLongs[409] =
+                    ((uint64_t) (index[flatIds[4090]] & 63u))
+                  | (((uint64_t) (index[flatIds[4091]] & 63u)) << 6)
+                  | (((uint64_t) (index[flatIds[4092]] & 63u)) << 12)
+                  | (((uint64_t) (index[flatIds[4093]] & 63u)) << 18)
+                  | (((uint64_t) (index[flatIds[4094]] & 63u)) << 24)
+                  | (((uint64_t) (index[flatIds[4095]] & 63u)) << 30);
+            return 410;
+        }
+        if (memBits == 8) {
+            for (int32_t w = 0, i = 0; w < 512; ++w, i += 8) {
+                if (flat_all_equal_u16(flatIds + i, 8)) {
+                    rawLongs[w] = (uint64_t) index[flatIds[i]] * UINT64_C(0x0101010101010101);
+                    continue;
+                }
+                rawLongs[w] =
+                        ((uint64_t) index[flatIds[i]])
+                      | (((uint64_t) index[flatIds[i + 1]]) << 8)
+                      | (((uint64_t) index[flatIds[i + 2]]) << 16)
+                      | (((uint64_t) index[flatIds[i + 3]]) << 24)
+                      | (((uint64_t) index[flatIds[i + 4]]) << 32)
+                      | (((uint64_t) index[flatIds[i + 5]]) << 40)
+                      | (((uint64_t) index[flatIds[i + 6]]) << 48)
+                      | (((uint64_t) index[flatIds[i + 7]]) << 56);
+            }
+            return 512;
+        }
+        return -1;
+    }
+
+    if (memBits == 1) {
+        for (int32_t w = 0, i = 0; w < 64; ++w, i += 64) {
+            uint64_t v = 0ULL;
+            for (int32_t k = 0; k < 64; ++k) {
+                v |= safe_pal_idx(index, idxLen, flatIds[i + k], 1ULL) << k;
+            }
+            rawLongs[w] = v;
+        }
+        return 64;
+    }
+    if (memBits == 2) {
+        for (int32_t w = 0, i = 0; w < 128; ++w, i += 32) {
+            uint64_t v = 0ULL;
+            for (int32_t k = 0; k < 32; ++k) {
+                v |= safe_pal_idx(index, idxLen, flatIds[i + k], 3ULL) << (k << 1);
+            }
+            rawLongs[w] = v;
+        }
+        return 128;
+    }
+    if (memBits == 3) {
+        int32_t i = 0;
+        for (int32_t w = 0; w < 195; ++w, i += 21) {
+            uint64_t v = 0ULL;
+            for (int32_t k = 0; k < 21; ++k) {
+                v |= safe_pal_idx(index, idxLen, flatIds[i + k], 7ULL) << (k * 3);
+            }
+            rawLongs[w] = v;
+        }
+        rawLongs[195] = safe_pal_idx(index, idxLen, flatIds[4095], 7ULL);
+        return 196;
+    }
 
     if (memBits == 4) {
         for (int32_t w = 0, i = 0; w < 256; ++w, i += 16) {
@@ -550,461 +752,176 @@ PILLOW_API int32_t pillow_climate_prepare_cols_5d(
     return 1;
 }
 
-/*
- * Exact ParallelChunkLighter.drainSelfSourceQueue native BFS kernel.
- *
- * state[0] = qHead, state[1] = qTail, state[2] = dirtyCount, state[3] = needWIdx
- * Return codes:
- *   0 = queue completely drained
- *   1 = need Java to copy flat section state[3] into flatSlab (then resume)
- *   2 = need Java to grow queue (then resume)
- *   3 = need Java to grow lightSlab / dirtySlots (then resume)
- *   4 = rare Java fallback for single entry at queue[state[0]] (partial-vs-partial / non-flat)
- *   5 = safepoint yield (maxSteps reached, resume immediately)
- */
-static const int32_t LIGHT_DX[6] = { 0, 0, 0, 0, -1, 1 };
-static const int32_t LIGHT_DY[6] = { -1, 1, 0, 0, 0, 0 };
-static const int32_t LIGHT_DZ[6] = { 0, 0, -1, 1, 0, 0 };
-static const int32_t LIGHT_OFF_DELTA[6] = { -256, 256, -16, 16, -1, 1 };
-static const uint32_t LIGHT_SKIP_OPP[6] = {
-    0x3Fu & ~(1u << 1),
-    0x3Fu & ~(1u << 0),
-    0x3Fu & ~(1u << 3),
-    0x3Fu & ~(1u << 2),
-    0x3Fu & ~(1u << 5),
-    0x3Fu & ~(1u << 4)
-};
+PILLOW_API int32_t pillow_climate_resolve_grid_264(
+        const int32_t *bounds,
+        const int64_t *offSq,
+        const int32_t *childStart,
+        const int32_t *childEnd,
+        int32_t nodeCount,
+        int32_t targetDepth0,
+        int32_t targetDepth1,
+        int32_t depthHiDelta,
+        const int32_t *exceptions,
+        const int32_t *excLo,
+        const int32_t *excHi,
+        int32_t excLen,
+        const float *b0,
+        const float *b1,
+        const float *b2,
+        const float *b3,
+        const float *b4,
+        const float *b5,
+        int32_t colCount,
+        int32_t sizeY,
+        int32_t depth2D,
+        int64_t *t0Arr,
+        int64_t *t1Arr,
+        int64_t *t2Arr,
+        int64_t *t3Arr,
+        int64_t *t5Arr,
+        int32_t *outNodeIdx,
+        int32_t *prevGroupHints) {
+    if (nodeCount <= 0 || colCount <= 0 || sizeY <= 0 || excLen < 0 || excLen > 8) return 0;
 
-static inline int32_t light_pack_entry(int32_t gx, int32_t gz, int32_t gy, int32_t level, uint32_t dirMask, int32_t fromEmpty) {
-    uint32_t v = ((uint32_t) (gx & 63))
-            | (((uint32_t) (gz & 63)) << 6)
-            | (((uint32_t) (gy & 511)) << 12)
-            | (((uint32_t) (level & 15)) << 21)
-            | ((dirMask & 63u) << 25);
-    if (fromEmpty) v |= 0x80000000u;
-    return (int32_t) v;
-}
-
-static inline uint32_t ctz_u32(uint32_t x) {
-    return (uint32_t) __builtin_ctz(x);
-}
-
-static inline int32_t light_pause_entry(
-        int32_t *queue, int32_t *state, int32_t qHead, int32_t qTail, int32_t dirtyCount,
-        int32_t entry, uint32_t rem, int32_t fromEmptyShape, int32_t code, int32_t needWIdx) {
-    uint32_t updated = ((uint32_t) entry & ~(63u << 25)) | ((rem & 63u) << 25);
-    if (fromEmptyShape) updated |= 0x80000000u;
-    queue[qHead - 1] = (int32_t) updated;
-    state[0] = qHead - 1;
-    state[1] = qTail;
-    state[2] = dirtyCount;
-    state[3] = needWIdx;
-    return code;
-}
-
-PILLOW_API int32_t pillow_light_bfs_drain_v2(
-        int32_t *queue,
-        int32_t queueCap,
-        int32_t *state,
-        uint8_t *lightSlab,
-        int32_t lightSlabCap,
-        int32_t *slotToSlab,
-        uint8_t *secFill,
-        int32_t *dirtySlots,
-        const int32_t *colTopSec,
-        const uint8_t *secKind,
-        const int32_t *wIdxToFlatSlab,
-        const uint16_t *flatSlab,
-        int32_t flatSlabCap,
-        const uint8_t *dampTable,
-        const uint8_t *emptyShapeTable,
-        const uint16_t *faceMaskTable,
-        int32_t tableLen,
-        int32_t worldSecCount,
-        int32_t lightSecCount,
-        int32_t maxLightHeight,
-        int32_t maxSteps,
-        const int32_t *neighborSkyMinY) {
-    if (lightSecCount <= 0 || lightSecCount > 32 || maxLightHeight != (lightSecCount << 4)) {
-        return 4;
+    for (int32_t e = 0; e < excLen; ++e) {
+        if (exceptions[e] < 0 || exceptions[e] >= nodeCount) return 0;
     }
-    int32_t qHead = state[0];
-    int32_t qTail = state[1];
-    int32_t dirtyCount = state[2];
-    const uint32_t uTableLen = (uint32_t) tableLen;
-    int32_t steps = 0;
 
-    /* Wave 28: cache resolved from-section metadata across consecutive same-section BFS pops */
-    int32_t cachedFromSlot = -1;
-    uint8_t *cachedFromBuf = NULL;
-    int32_t cachedFromWIdx = -1;
-    uint8_t cachedFromSecKind = 0;
-    int32_t cachedFromFlatIdx = -2;
-    const int32_t *cachedNSkyCol = NULL;
+    int32_t hint0 = prevGroupHints[0];
+    int32_t hint1 = prevGroupHints[1];
+    int32_t anyTie = 0;
 
-    while (qHead < qTail) {
-        if (steps >= maxSteps) {
-            state[0] = qHead;
-            state[1] = qTail;
-            state[2] = dirtyCount;
-            state[3] = -1;
-            return 5;
+    for (int32_t col = 0; col < colCount; ++col) {
+        const float f0 = b0[col];
+        const float f1 = b1[col];
+        const float f2 = b2[col];
+        const float f3 = b3[col];
+        const float f5 = b5[col];
+        /* Guard exact Java (long)(v * 10000.0F) inside [-5e8, +5e8] with zero NaN/Inf/UB risk */
+        if (!(f0 >= -50000.0f && f0 <= 50000.0f)
+                || !(f1 >= -50000.0f && f1 <= 50000.0f)
+                || !(f2 >= -50000.0f && f2 <= 50000.0f)
+                || !(f3 >= -50000.0f && f3 <= 50000.0f)
+                || !(f5 >= -50000.0f && f5 <= 50000.0f)) {
+            return 0;
         }
-        if (queueCap - qTail < 6) {
-            state[0] = qHead;
-            state[1] = qTail;
-            state[2] = dirtyCount;
-            state[3] = -1;
-            return 2;
+        const int64_t t0 = (int64_t) (f0 * 10000.0f);
+        const int64_t t1 = (int64_t) (f1 * 10000.0f);
+        const int64_t t2 = (int64_t) (f2 * 10000.0f);
+        const int64_t t3 = (int64_t) (f3 * 10000.0f);
+        const int64_t t5 = (int64_t) (f5 * 10000.0f);
+        if (t0 < -500000000LL || t0 > 500000000LL
+                || t1 < -500000000LL || t1 > 500000000LL
+                || t2 < -500000000LL || t2 > 500000000LL
+                || t3 < -500000000LL || t3 > 500000000LL
+                || t5 < -500000000LL || t5 > 500000000LL) {
+            return 0;
         }
-        ++steps;
+        t0Arr[col] = t0;
+        t1Arr[col] = t1;
+        t2Arr[col] = t2;
+        t3Arr[col] = t3;
+        t5Arr[col] = t5;
 
-        const int32_t entry = queue[qHead++];
-        const int32_t gx = entry & 63;
-        const int32_t gz = (entry >> 6) & 63;
-        const int32_t gy = (entry >> 12) & 511;
-        const int32_t fromLevel = (entry >> 21) & 15;
-        const uint32_t dirMask = ((uint32_t) entry >> 25) & 63u;
-        int32_t fromEmptyShape = entry < 0 ? 1 : 0;
+        const int32_t i0 = (int32_t) t0;
+        const int32_t i1 = (int32_t) t1;
+        const int32_t i2 = (int32_t) t2;
+        const int32_t i3 = (int32_t) t3;
+        const int32_t i5 = (int32_t) t5;
 
-        if (gx >= 48 || gz >= 48 || gy >= maxLightHeight) {
+        int32_t n0; int64_t d0_5; uint8_t td0;
+        if (!search_group_5d(bounds, offSq, childStart, childEnd, nodeCount,
+                targetDepth0, depthHiDelta, i0, i1, i2, i3, i5, hint0, &n0, &d0_5, &td0)) {
+            return 0;
+        }
+        if (n0 >= 0) hint0 = n0;
+
+        int32_t n1; int64_t d1_5; uint8_t td1;
+        if (!search_group_5d(bounds, offSq, childStart, childEnd, nodeCount,
+                targetDepth1, depthHiDelta, i0, i1, i2, i3, i5, hint1, &n1, &d1_5, &td1)) {
+            return 0;
+        }
+        if (n1 >= 0) hint1 = n1;
+
+        int64_t colExcD5[8];
+        int64_t minExcD5 = INT64_MAX;
+        for (int32_t e = 0; e < excLen; ++e) {
+            int64_t ed = node_dist_5d_int(bounds, offSq, exceptions[e], i0, i1, i2, i3, i5);
+            colExcD5[e] = ed;
+            if (ed < minExcD5) minExcD5 = ed;
+        }
+
+        const int32_t colBase = depth2D ? col : (col * sizeY);
+        const int32_t yCount = depth2D ? 1 : sizeY;
+        if (n0 < 0 || n1 < 0) {
+            for (int32_t y = 0; y < yCount; ++y) outNodeIdx[colBase + y] = -1;
+            anyTie = 1;
             continue;
         }
 
-        const int32_t fromCidx = (gz >> 4) * 3 + (gx >> 4);
-        const int32_t fromLsy = gy >> 4;
-        const int32_t fromSlot = fromCidx * lightSecCount + fromLsy;
-        const int32_t fx = gx & 15;
-        const int32_t fy = gy & 15;
-        const int32_t fz = gz & 15;
-        const int32_t fromOff = (fy << 8) | (fz << 4) | fx;
-
-        uint8_t *fromBuf;
-        int32_t fromWIdx;
-        uint8_t fromSecKind;
-        int32_t fromFlatIdx;
-        const int32_t *nSkyCol;
-        if (fromSlot == cachedFromSlot && cachedFromBuf != NULL) {
-            fromBuf = cachedFromBuf;
-            fromWIdx = cachedFromWIdx;
-            fromSecKind = cachedFromSecKind;
-            fromFlatIdx = cachedFromFlatIdx;
-            nSkyCol = cachedNSkyCol;
-        } else {
-            const int32_t fromSlabIdx = slotToSlab[fromSlot];
-            if (fromSlabIdx >= lightSlabCap) {
-                return light_pause_entry(queue, state, qHead, qTail, dirtyCount, entry, dirMask, fromEmptyShape, 4, -1);
-            }
-            fromBuf = fromSlabIdx >= 0 ? (lightSlab + ((size_t) fromSlabIdx << 12)) : NULL;
-            const int32_t fromWorldSec = fromLsy - 1;
-            fromWIdx = (fromWorldSec >= 0 && fromWorldSec < worldSecCount) ? (fromCidx * worldSecCount + fromWorldSec) : -1;
-            fromSecKind = fromWIdx >= 0 ? secKind[fromWIdx] : 0; /* 0 = SEC_EMPTY */
-            fromFlatIdx = fromWIdx >= 0 ? wIdxToFlatSlab[fromWIdx] : -2;
-            nSkyCol = (neighborSkyMinY != NULL && fromCidx != 4)
-                    ? (neighborSkyMinY + (fromCidx << 8)) : NULL;
-            if (fromBuf != NULL) {
-                cachedFromSlot = fromSlot;
-                cachedFromBuf = fromBuf;
-                cachedFromWIdx = fromWIdx;
-                cachedFromSecKind = fromSecKind;
-                cachedFromFlatIdx = fromFlatIdx;
-                cachedNSkyCol = nSkyCol;
-            }
-        }
-        const int32_t curFromLevel = fromBuf != NULL ? (int32_t) fromBuf[fromOff] : (secFill[fromSlot] == 1 ? 15 : 0);
-        if (curFromLevel != fromLevel) {
-            continue;
-        }
-
-        const int32_t maxNewLevel = fromLevel - 1;
-
-        /* Fast interior path: all 6 neighbors live in the exact same section */
-        if (fromBuf != NULL && fx > 0 && fx < 15 && fy > 0 && fy < 15 && fz > 0 && fz < 15) {
-            if (fromSecKind == 0) { /* SEC_EMPTY */
-                if (nSkyCol == NULL) {
-                    for (uint32_t rem = dirMask; rem != 0u; rem &= rem - 1u) {
-                        const uint32_t d = ctz_u32(rem);
-                        const int32_t nOff = fromOff + LIGHT_OFF_DELTA[d];
-                        if (maxNewLevel > (int32_t) fromBuf[nOff]) {
-                            fromBuf[nOff] = (uint8_t) maxNewLevel;
-                            if (maxNewLevel > 1) {
-                                queue[qTail++] = light_pack_entry(gx + LIGHT_DX[d], gz + LIGHT_DZ[d], gy + LIGHT_DY[d], maxNewLevel, LIGHT_SKIP_OPP[d], 1);
-                            }
-                        }
-                    }
-                } else {
-                    for (uint32_t rem = dirMask; rem != 0u; rem &= rem - 1u) {
-                        const uint32_t d = ctz_u32(rem);
-                        const int32_t nx = gx + LIGHT_DX[d];
-                        const int32_t ny = gy + LIGHT_DY[d];
-                        const int32_t nz = gz + LIGHT_DZ[d];
-                        if (ny >= nSkyCol[((nz & 15) << 4) | (nx & 15)]) {
-                            continue;
-                        }
-                        const int32_t nOff = fromOff + LIGHT_OFF_DELTA[d];
-                        if (maxNewLevel > (int32_t) fromBuf[nOff]) {
-                            fromBuf[nOff] = (uint8_t) maxNewLevel;
-                            if (maxNewLevel > 1) {
-                                queue[qTail++] = light_pack_entry(nx, nz, ny, maxNewLevel, LIGHT_SKIP_OPP[d], 1);
-                            }
-                        }
-                    }
-                }
+        for (int32_t y = 0; y < yCount; ++y) {
+            const float f4 = b4[colBase + y];
+            if (!(f4 >= -50000.0f && f4 <= 50000.0f)) {
+                outNodeIdx[colBase + y] = -1;
+                anyTie = 1;
                 continue;
             }
-            if (fromSecKind == 3 && fromFlatIdx == -1) {
-                return light_pause_entry(queue, state, qHead, qTail, dirtyCount, entry, dirMask, fromEmptyShape, 1, fromWIdx);
-            }
-            if (fromFlatIdx >= 0 && fromFlatIdx < flatSlabCap) {
-                const uint16_t *const fromFlat = flatSlab + ((size_t) fromFlatIdx << 12);
-                int32_t fromSid = -1;
-                int32_t fromEmptyResolved = fromEmptyShape;
-                for (uint32_t rem = dirMask; rem != 0u; rem &= rem - 1u) {
-                    const uint32_t d = ctz_u32(rem);
-                    const int32_t nOff = fromOff + LIGHT_OFF_DELTA[d];
-                    const int32_t curLevel = (int32_t) fromBuf[nOff];
-                    if (maxNewLevel <= curLevel) continue;
-                    const int32_t nx = gx + LIGHT_DX[d];
-                    const int32_t ny = gy + LIGHT_DY[d];
-                    const int32_t nz = gz + LIGHT_DZ[d];
-                    if (nSkyCol != NULL && ny >= nSkyCol[((nz & 15) << 4) | (nx & 15)]) {
-                        continue;
-                    }
-                    const uint32_t toSid = (uint32_t) fromFlat[nOff];
-                    if (toSid == 0u && fromEmptyShape) {
-                        fromBuf[nOff] = (uint8_t) maxNewLevel;
-                        if (maxNewLevel > 1) {
-                            queue[qTail++] = light_pack_entry(nx, nz, ny, maxNewLevel, LIGHT_SKIP_OPP[d], 1);
-                        }
-                        continue;
-                    }
-                    if (toSid >= uTableLen) {
-                        return light_pause_entry(queue, state, qHead, qTail, dirtyCount, entry, rem, fromEmptyShape, 4, -1);
-                    }
-                    const int32_t newLevel = fromLevel - (int32_t) dampTable[toSid];
-                    if (newLevel <= curLevel) continue;
-                    const int32_t toEmpty = emptyShapeTable[toSid] != 0 ? 1 : 0;
-                    if (!fromEmptyShape || !toEmpty) {
-                        if (!fromEmptyResolved) {
-                            fromEmptyResolved = 1;
-                            const uint32_t fSid = (uint32_t) fromFlat[fromOff];
-                            if (fSid >= uTableLen) {
-                                return light_pause_entry(queue, state, qHead, qTail, dirtyCount, entry, rem, fromEmptyShape, 4, -1);
-                            }
-                            fromSid = (int32_t) fSid;
-                            fromEmptyShape = emptyShapeTable[fSid] != 0 ? 1 : 0;
-                        }
-                        if (!fromEmptyShape || !toEmpty) {
-                            const uint32_t dBit = 1u << d;
-                            const uint32_t oBit = 1u << (d ^ 1u);
-                            const uint32_t fMask = fromEmptyShape ? 0u : (uint32_t) faceMaskTable[fromSid];
-                            const uint32_t tMask = toEmpty ? 0u : (uint32_t) faceMaskTable[toSid];
-                            if (((fMask & (dBit << 6)) != 0u) || ((tMask & (oBit << 6)) != 0u)) {
-                                continue;
-                            }
-                            if (((fMask & dBit) != 0u) && ((tMask & oBit) != 0u)) {
-                                return light_pause_entry(queue, state, qHead, qTail, dirtyCount, entry, rem, fromEmptyShape, 4, -1);
-                            }
-                        }
-                    }
-                    fromBuf[nOff] = (uint8_t) newLevel;
-                    if (newLevel > 1) {
-                        queue[qTail++] = light_pack_entry(nx, nz, ny, newLevel, LIGHT_SKIP_OPP[d], toEmpty);
-                    }
-                }
+            const int64_t t4 = (int64_t) (f4 * 10000.0f);
+            if (t4 < -500000000LL || t4 > 500000000LL) {
+                outNodeIdx[colBase + y] = -1;
+                anyTie = 1;
                 continue;
             }
-        }
+            const int64_t dd0 = t4 >= targetDepth0 ? (t4 - targetDepth0 + 1LL) : (targetDepth0 - t4);
+            const int64_t d0 = d0_5 + dd0 * dd0;
+            const int64_t dd1 = t4 >= targetDepth1 ? (t4 - targetDepth1 + 1LL) : (targetDepth1 - t4);
+            const int64_t d1 = d1_5 + dd1 * dd1;
 
-        /* General boundary / mixed path */
-        int32_t fromEmptyResolved = fromEmptyShape;
-        int32_t fromSid = -1;
-        const int32_t gxBase = gx & ~15;
-        const int32_t gyBase = gy & ~15;
-        const int32_t gzBase = gz & ~15;
-
-        for (uint32_t rem = dirMask; rem != 0u; rem &= rem - 1u) {
-            const uint32_t d = ctz_u32(rem);
-            const int32_t nx = gx + LIGHT_DX[d];
-            const int32_t ny = gy + LIGHT_DY[d];
-            const int32_t nz = gz + LIGHT_DZ[d];
-            if (nx < 0 || nx >= 48 || nz < 0 || nz >= 48 || ny < 0 || ny >= maxLightHeight) {
-                continue;
-            }
-
-            const int32_t sameSec = ((nx & ~15) == gxBase) && ((ny & ~15) == gyBase) && ((nz & ~15) == gzBase);
-            int32_t toCidx, toLsy, toSlot;
-            if (sameSec) {
-                toCidx = fromCidx;
-                toLsy = fromLsy;
-                toSlot = fromSlot;
+            int64_t bestD;
+            int32_t bestNode;
+            uint8_t bestTied;
+            if (d0 < d1) {
+                bestD = d0; bestNode = n0; bestTied = td0;
+            } else if (d1 < d0) {
+                bestD = d1; bestNode = n1; bestTied = td1;
             } else {
-                toCidx = (nz >> 4) * 3 + (nx >> 4);
-                toLsy = ny >> 4;
-                toSlot = toCidx * lightSecCount + toLsy;
-                if (toLsy >= colTopSec[toCidx]) {
-                    continue;
+                bestD = d0; bestNode = n0; bestTied = 1;
+            }
+
+            if (excLen > 0 && bestD >= minExcD5) {
+                for (int32_t e = 0; e < excLen; ++e) {
+                    const int64_t ed5 = colExcD5[e];
+                    if (ed5 > bestD) continue;
+                    int64_t dd = t4 - (int64_t) excHi[e];
+                    const int64_t dl = (int64_t) excLo[e] - t4;
+                    if (dl > dd) dd = dl;
+                    if (dd < 0LL) dd = 0LL;
+                    const int64_t de = ed5 + dd * dd;
+                    if (de < bestD) {
+                        bestD = de;
+                        bestNode = exceptions[e];
+                        bestTied = 0;
+                    } else if (de == bestD) {
+                        bestTied = 1;
+                    }
                 }
             }
 
-            const int32_t nlx = nx & 15;
-            const int32_t nly = ny & 15;
-            const int32_t nlz = nz & 15;
-            if (neighborSkyMinY != NULL && toCidx != 4 && ny >= neighborSkyMinY[(toCidx << 8) | (nlz << 4) | nlx]) {
-                continue;
-            }
-            const int32_t nOff = (nly << 8) | (nlz << 4) | nlx;
-            int32_t toSlabIdx = slotToSlab[toSlot];
-            if (toSlabIdx >= lightSlabCap) {
-                return light_pause_entry(queue, state, qHead, qTail, dirtyCount, entry, rem, fromEmptyShape, 4, -1);
-            }
-            uint8_t *toBuf = toSlabIdx >= 0 ? (lightSlab + ((size_t) toSlabIdx << 12)) : NULL;
-            const int32_t curLevel = toBuf != NULL ? (int32_t) toBuf[nOff] : (secFill[toSlot] == 1 ? 15 : 0);
-            if (maxNewLevel <= curLevel) {
-                continue;
-            }
-
-            int32_t wIdx;
-            uint8_t kind;
-            if (sameSec) {
-                wIdx = fromWIdx;
-                kind = fromSecKind;
+            if (bestTied) {
+                outNodeIdx[colBase + y] = -1;
+                anyTie = 1;
             } else {
-                const int32_t toWorldSec = toLsy - 1;
-                if (toWorldSec < 0 || toWorldSec >= worldSecCount) {
-                    wIdx = -1;
-                    kind = 0;
-                } else {
-                    wIdx = toCidx * worldSecCount + toWorldSec;
-                    kind = secKind[wIdx];
-                }
-            }
-
-            int32_t newLevel;
-            int32_t toEmpty;
-            if (wIdx < 0 || kind == 0) { /* SEC_EMPTY */
-                if (!fromEmptyShape) {
-                    if (!fromEmptyResolved) {
-                        if (fromWIdx < 0 || fromSecKind == 0) {
-                            fromEmptyResolved = 1;
-                            fromEmptyShape = 1;
-                        } else if (fromSecKind == 3) {
-                            if (fromFlatIdx == -1) {
-                                return light_pause_entry(queue, state, qHead, qTail, dirtyCount, entry, rem, fromEmptyShape, 1, fromWIdx);
-                            }
-                            if (fromFlatIdx < 0 || fromFlatIdx >= flatSlabCap) {
-                                return light_pause_entry(queue, state, qHead, qTail, dirtyCount, entry, rem, fromEmptyShape, 4, -1);
-                            }
-                            const uint32_t fSid = (uint32_t) flatSlab[((size_t) fromFlatIdx << 12) + (size_t) fromOff];
-                            if (fSid >= uTableLen) {
-                                return light_pause_entry(queue, state, qHead, qTail, dirtyCount, entry, rem, fromEmptyShape, 4, -1);
-                            }
-                            fromEmptyResolved = 1;
-                            fromSid = (int32_t) fSid;
-                            fromEmptyShape = emptyShapeTable[fSid] != 0 ? 1 : 0;
-                        } else {
-                            return light_pause_entry(queue, state, qHead, qTail, dirtyCount, entry, rem, fromEmptyShape, 4, -1);
-                        }
-                    }
-                    if (!fromEmptyShape) {
-                        const uint32_t dBit = 1u << d;
-                        const uint32_t fMask = (uint32_t) faceMaskTable[fromSid];
-                        if ((fMask & (dBit << 6)) != 0u) {
-                            continue;
-                        }
-                        /* toState is AIR (toMask == 0), so (toMask & oBit) == 0 -> never occluded if not full face */
-                    }
-                }
-                newLevel = maxNewLevel;
-                toEmpty = 1;
-            } else if (kind == 1) { /* SEC_SINGLE_OPAQUE */
-                continue;
-            } else if (kind == 2) { /* SEC_SINGLE_OTHER -> Java */
-                return light_pause_entry(queue, state, qHead, qTail, dirtyCount, entry, rem, fromEmptyShape, 4, -1);
-            } else { /* SEC_MIXED */
-                const int32_t toFlatIdx = sameSec ? fromFlatIdx : wIdxToFlatSlab[wIdx];
-                if (toFlatIdx == -1) {
-                    return light_pause_entry(queue, state, qHead, qTail, dirtyCount, entry, rem, fromEmptyShape, 1, wIdx);
-                }
-                if (toFlatIdx < 0 || toFlatIdx >= flatSlabCap) {
-                    return light_pause_entry(queue, state, qHead, qTail, dirtyCount, entry, rem, fromEmptyShape, 4, -1);
-                }
-                const uint32_t toSid = (uint32_t) flatSlab[((size_t) toFlatIdx << 12) + (size_t) nOff];
-                if (toSid == 0u && fromEmptyShape) {
-                    newLevel = maxNewLevel;
-                    toEmpty = 1;
-                } else {
-                if (toSid >= uTableLen) {
-                    return light_pause_entry(queue, state, qHead, qTail, dirtyCount, entry, rem, fromEmptyShape, 4, -1);
-                }
-                newLevel = fromLevel - (int32_t) dampTable[toSid];
-                if (newLevel <= curLevel) {
-                    continue;
-                }
-                toEmpty = emptyShapeTable[toSid] != 0 ? 1 : 0;
-                if (!fromEmptyShape || !toEmpty) {
-                    if (!fromEmptyResolved) {
-                        if (fromWIdx < 0 || fromSecKind == 0) {
-                            fromEmptyResolved = 1;
-                            fromEmptyShape = 1;
-                        } else if (fromSecKind == 3) {
-                            if (fromFlatIdx == -1) {
-                                return light_pause_entry(queue, state, qHead, qTail, dirtyCount, entry, rem, fromEmptyShape, 1, fromWIdx);
-                            }
-                            if (fromFlatIdx < 0 || fromFlatIdx >= flatSlabCap) {
-                                return light_pause_entry(queue, state, qHead, qTail, dirtyCount, entry, rem, fromEmptyShape, 4, -1);
-                            }
-                            const uint32_t fSid = (uint32_t) flatSlab[((size_t) fromFlatIdx << 12) + (size_t) fromOff];
-                            if (fSid >= uTableLen) {
-                                return light_pause_entry(queue, state, qHead, qTail, dirtyCount, entry, rem, fromEmptyShape, 4, -1);
-                            }
-                            fromEmptyResolved = 1;
-                            fromSid = (int32_t) fSid;
-                            fromEmptyShape = emptyShapeTable[fSid] != 0 ? 1 : 0;
-                        } else {
-                            return light_pause_entry(queue, state, qHead, qTail, dirtyCount, entry, rem, fromEmptyShape, 4, -1);
-                        }
-                    }
-                    if (!fromEmptyShape || !toEmpty) {
-                        const uint32_t dBit = 1u << d;
-                        const uint32_t oBit = 1u << (d ^ 1u);
-                        const uint32_t fMask = fromEmptyShape ? 0u : (uint32_t) faceMaskTable[fromSid];
-                        const uint32_t tMask = toEmpty ? 0u : (uint32_t) faceMaskTable[toSid];
-                        if (((fMask & (dBit << 6)) != 0u) || ((tMask & (oBit << 6)) != 0u)) {
-                            continue;
-                        }
-                        if (((fMask & dBit) != 0u) && ((tMask & oBit) != 0u)) {
-                            return light_pause_entry(queue, state, qHead, qTail, dirtyCount, entry, rem, fromEmptyShape, 4, -1);
-                        }
-                    }
-                }
-                }
-            }
-
-            if (toBuf == NULL) {
-                if (dirtyCount >= lightSlabCap) {
-                    return light_pause_entry(queue, state, qHead, qTail, dirtyCount, entry, rem, fromEmptyShape, 3, -1);
-                }
-                toSlabIdx = dirtyCount;
-                dirtySlots[dirtyCount++] = toSlot;
-                slotToSlab[toSlot] = toSlabIdx;
-                toBuf = lightSlab + ((size_t) toSlabIdx << 12);
-                memset(toBuf, secFill[toSlot] == 1 ? 15 : 0, 4096);
-                secFill[toSlot] = 2; /* FILL_ARRAY */
-            }
-            toBuf[nOff] = (uint8_t) newLevel;
-            if (newLevel > 1) {
-                queue[qTail++] = light_pack_entry(nx, nz, ny, newLevel, LIGHT_SKIP_OPP[d], toEmpty);
+                outNodeIdx[colBase + y] = bestNode;
             }
         }
     }
 
-    state[0] = qHead;
-    state[1] = qTail;
-    state[2] = dirtyCount;
-    state[3] = -1;
-    return 0;
+    prevGroupHints[0] = hint0;
+    prevGroupHints[1] = hint1;
+    return anyTie ? 2 : 1;
 }
+
+/* Wave 11B: pillow_light_bfs_drain_v2 moved to SIMD/BMI2-dispatched pillow_wg264_impl.h / pillow_simd.c */
 
 PILLOW_API int32_t pillow_light_bfs_drain(
         int32_t *queue,
@@ -1044,6 +961,22 @@ PILLOW_API int32_t pillow_pack_light_nibbles(const uint8_t *src, int32_t srcOff,
     const uint8_t *const s = src + srcOff;
     const uint8_t first = (uint8_t) (s[0] & 15u);
     const uint8_t expectedPair = (uint8_t) (first | (first << 4));
+#if defined(__SSE2__)
+    const __m128i vMaskLo = _mm_set1_epi16(0x000F);
+    const __m128i vMaskHi = _mm_set1_epi16(0x00F0);
+    const __m128i vExp = _mm_set1_epi8((char) expectedPair);
+    __m128i vDiff = _mm_setzero_si128();
+    for (int32_t i = 0; i < 2048; i += 16) {
+        const __m128i a = _mm_loadu_si128((const __m128i *) (s + (i << 1)));
+        const __m128i b = _mm_loadu_si128((const __m128i *) (s + (i << 1) + 16));
+        const __m128i p0 = _mm_or_si128(_mm_and_si128(a, vMaskLo), _mm_and_si128(_mm_srli_epi16(a, 4), vMaskHi));
+        const __m128i p1 = _mm_or_si128(_mm_and_si128(b, vMaskLo), _mm_and_si128(_mm_srli_epi16(b, 4), vMaskHi));
+        const __m128i packed = _mm_packus_epi16(p0, p1);
+        _mm_storeu_si128((__m128i *) (dst + i), packed);
+        vDiff = _mm_or_si128(vDiff, _mm_xor_si128(packed, vExp));
+    }
+    return _mm_movemask_epi8(_mm_cmpeq_epi8(vDiff, _mm_setzero_si128())) == 0xFFFF ? (int32_t) first : -1;
+#else
     uint8_t diff = 0u;
     for (int32_t i = 0; i < 2048; ++i) {
         const int32_t j = i << 1;
@@ -1052,6 +985,7 @@ PILLOW_API int32_t pillow_pack_light_nibbles(const uint8_t *src, int32_t srcOff,
         diff |= (uint8_t) (pair ^ expectedPair);
     }
     return diff == 0u ? (int32_t) first : -1;
+#endif
 }
 
 /*
@@ -1075,7 +1009,8 @@ _Static_assert(offsetof(PillowPerlinOctave, permGz) == 6200, "permGz offset");
 _Static_assert(offsetof(PillowPerlinOctave, p0) == 8248, "p0 offset");
 _Static_assert(offsetof(PillowPerlinOctave, p1) == 9276, "p1 offset");
 _Static_assert(offsetof(PillowPerlinOctave, g4) == 10304, "g4 offset");
-_Static_assert(sizeof(PillowPerlinOctave) == 18496, "PillowPerlinOctave size");
+_Static_assert(sizeof(PillowPerlinOctave) == 20544, "PillowPerlinOctave size");
+_Static_assert(__builtin_offsetof(PillowPerlinOctave, permPair) == 18496, "PillowPerlinOctave permPair offset");
 _Static_assert(offsetof(PillowNoiseStackDesc, octaves) == 8, "octaves offset");
 
 /*
@@ -2352,259 +2287,11 @@ PILLOW_API int32_t pillow_ore_stamp_columns_264(
     return rc;
 }
 
+/* Wave 11B: pillow_ore_place_columns_264 moved to SIMD-dispatched pillow_wg264_impl.h / pillow_simd.c */
+
 /*
- * Wave 21B: Native C11 26.4.1 OreFeature column block stamper (exact parity with placeVeinColumns).
+ * Wave 13A: Native C11 LZ4Block framed compressor (zero heap allocations, 8 KiB stack hash table,
+ * 64-bit ctzll match-length scanning, exact xxHash32 checksums).
+ * 100% wire-compatible with net.jpountz.lz4.LZ4BlockInputStream & RegionFile.ReadScratch.prepareLz4.
  */
-PILLOW_API int32_t pillow_ore_place_columns_264(
-        const int32_t *minYCol, const int32_t *maxYCol,
-        int32_t xStart, int32_t zStart, int32_t sizeXZ,
-        int32_t minRelX, int32_t maxRelX, int32_t minRelZ, int32_t maxRelZ,
-        int32_t baseSecX, int32_t baseSecY, int32_t baseSecZ,
-        int32_t secSpanX, int32_t secSpanY, int32_t secSpanZ,
-        uint16_t *sec0, uint16_t *sec1, uint16_t *sec2, uint16_t *sec3,
-        uint16_t *sec4, uint16_t *sec5, uint16_t *sec6, uint16_t *sec7,
-        const int32_t *singleSids,
-        const int8_t *secAirState,
-        const uint16_t *targetSids,
-        const uint16_t *replSids,
-        const uint8_t *matchIndices,
-        int32_t matchCount,
-        float discardChance,
-        int64_t *rngState,
-        const uint8_t *airTable,
-        uint8_t *outUsedOrder,
-        int32_t *outUsedCount,
-        int32_t *outStatus) {
-    if (!outStatus) {
-        return -1;
-    }
-    outStatus[0] = 0;
-    outStatus[1] = 0;
-    const int32_t checkAirExposure = (discardChance > 0.0f) ? 1 : 0;
-    const int32_t probabilisticAir = (discardChance > 0.0f && discardChance < 1.0f) ? 1 : 0;
-    if (!minYCol || !maxYCol || !singleSids || !secAirState
-            || !targetSids || !replSids || !matchIndices
-            || !outUsedOrder || !outUsedCount
-            || sizeXZ <= 0 || sizeXZ > 64
-            || minRelX < 0 || maxRelX >= sizeXZ || minRelZ < 0 || maxRelZ >= sizeXZ
-            || matchCount <= 0 || matchCount > 32
-            || secSpanX <= 0 || secSpanY <= 0 || secSpanZ <= 0
-            || secSpanX > 8 || secSpanY > 8 || secSpanZ > 8) {
-        outStatus[1] = -1;
-        return -1;
-    }
-    if (minRelX > maxRelX || minRelZ > maxRelZ) {
-        return 0;
-    }
-    const int32_t numSecs = secSpanX * secSpanY * secSpanZ;
-    if (numSecs > 8) {
-        outStatus[1] = -1;
-        return -1;
-    }
-    if ((checkAirExposure && !airTable) || (probabilisticAir && !rngState)) {
-        outStatus[1] = -1;
-        return -1;
-    }
-    for (int32_t m = 0; m < matchCount; ++m) {
-        if (matchIndices[m] >= 32u) {
-            outStatus[1] = -1;
-            return -1;
-        }
-    }
-
-    uint16_t * const secs[8] = { sec0, sec1, sec2, sec3, sec4, sec5, sec6, sec7 };
-    uint32_t usedMask[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
-    int32_t anySingle = 0;
-    for (int32_t s = 0; s < numSecs; ++s) {
-        outUsedCount[s] = 0;
-        if (secs[s] == NULL && singleSids[s] >= 0) {
-            anySingle = 1;
-        }
-    }
-
-    /* Validate column bounds against loaded section box & aggregate work cap */
-    const int64_t pad = checkAirExposure ? 1 : 0;
-    const int64_t secEndX = (int64_t) baseSecX + (int64_t) secSpanX;
-    const int64_t secEndY = (int64_t) baseSecY + (int64_t) secSpanY;
-    const int64_t secEndZ = (int64_t) baseSecZ + (int64_t) secSpanZ;
-    int64_t workEstimate = 0;
-    for (int32_t kx = minRelX; kx <= maxRelX; ++kx) {
-        int64_t wx64 = (int64_t) xStart + (int64_t) kx;
-        if (wx64 < (int64_t) INT32_MIN + 16 || wx64 > (int64_t) INT32_MAX - 16) {
-            outStatus[1] = -1;
-            return -1;
-        }
-        int32_t row = kx * sizeXZ;
-        for (int32_t kz = minRelZ; kz <= maxRelZ; ++kz) {
-            int32_t y0 = minYCol[row + kz];
-            if (y0 == INT32_MAX) continue;
-            int32_t y1 = maxYCol[row + kz];
-            if (y0 > y1) continue;
-            int64_t wz64 = (int64_t) zStart + (int64_t) kz;
-            if (wz64 < (int64_t) INT32_MIN + 16 || wz64 > (int64_t) INT32_MAX - 16
-                    || y0 < INT32_MIN + 16 || y1 > INT32_MAX - 16) {
-                outStatus[1] = -1;
-                return -1;
-            }
-            if (((wx64 - pad) >> 4) < (int64_t) baseSecX || ((wx64 + pad) >> 4) >= secEndX
-                    || (((int64_t) y0 - pad) >> 4) < (int64_t) baseSecY || (((int64_t) y1 + pad) >> 4) >= secEndY
-                    || ((wz64 - pad) >> 4) < (int64_t) baseSecZ || ((wz64 + pad) >> 4) >= secEndZ) {
-                outStatus[1] = -1;
-                return -1;
-            }
-            workEstimate += (int64_t) y1 - (int64_t) y0 + 1;
-            if (workEstimate > PILLOW_MAX_CRITICAL_ORE_WORK) {
-                outStatus[1] = -1;
-                return -1;
-            }
-        }
-    }
-
-    if (anySingle) {
-        int32_t promoteMask = 0;
-        for (int32_t kx = minRelX; kx <= maxRelX; ++kx) {
-            int32_t wx = xStart + kx;
-            int32_t ix = ashr_i32(wx, 4) - baseSecX;
-            int32_t row = kx * sizeXZ;
-            for (int32_t kz = minRelZ; kz <= maxRelZ; ++kz) {
-                int32_t y0 = minYCol[row + kz];
-                if (y0 == INT32_MAX) continue;
-                int32_t y1 = maxYCol[row + kz];
-                if (y0 > y1) continue;
-                int32_t wz = zStart + kz;
-                int32_t iz = ashr_i32(wz, 4) - baseSecZ;
-                for (int32_t y = y0; y <= y1; ++y) {
-                    int32_t iy = ashr_i32(y, 4) - baseSecY;
-                    int32_t slot = (ix * secSpanY + iy) * secSpanZ + iz;
-                    if (secs[slot] == NULL && singleSids[slot] >= 0 && (promoteMask & (1 << slot)) == 0) {
-                        if (checkAirExposure && !probabilisticAir) {
-                            int32_t a0 = ore_is_neighbor_air(wx, y - 1, wz, baseSecX, baseSecY, baseSecZ, secSpanX, secSpanY, secSpanZ, secs, secAirState, airTable);
-                            int32_t a1 = ore_is_neighbor_air(wx, y + 1, wz, baseSecX, baseSecY, baseSecZ, secSpanX, secSpanY, secSpanZ, secs, secAirState, airTable);
-                            int32_t a2 = ore_is_neighbor_air(wx, y, wz - 1, baseSecX, baseSecY, baseSecZ, secSpanX, secSpanY, secSpanZ, secs, secAirState, airTable);
-                            int32_t a3 = ore_is_neighbor_air(wx, y, wz + 1, baseSecX, baseSecY, baseSecZ, secSpanX, secSpanY, secSpanZ, secs, secAirState, airTable);
-                            int32_t a4 = ore_is_neighbor_air(wx - 1, y, wz, baseSecX, baseSecY, baseSecZ, secSpanX, secSpanY, secSpanZ, secs, secAirState, airTable);
-                            int32_t a5 = ore_is_neighbor_air(wx + 1, y, wz, baseSecX, baseSecY, baseSecZ, secSpanX, secSpanY, secSpanZ, secs, secAirState, airTable);
-                            if (a0 < 0 || a1 < 0 || a2 < 0 || a3 < 0 || a4 < 0 || a5 < 0) {
-                                outStatus[1] = -1;
-                                return -1;
-                            }
-                            if (a0 || a1 || a2 || a3 || a4 || a5) continue;
-                        }
-                        promoteMask |= (1 << slot);
-                    }
-                }
-            }
-        }
-        if (promoteMask != 0) {
-            outStatus[1] = promoteMask;
-            return 1;
-        }
-    }
-
-    int32_t placed = 0;
-    const uint16_t t0 = targetSids[0];
-    const uint16_t r0 = replSids[0];
-    const uint8_t m0idx = matchIndices[0];
-    const uint32_t m0bit = UINT32_C(1) << (uint32_t) m0idx;
-    uint64_t sLo = probabilisticAir ? (uint64_t) rngState[0] : 0ULL;
-    uint64_t sHi = probabilisticAir ? (uint64_t) rngState[1] : 0ULL;
-
-    for (int32_t kx = minRelX; kx <= maxRelX; ++kx) {
-        int32_t wx = xStart + kx;
-        int32_t lx = wx & 15;
-        int32_t ix = ashr_i32(wx, 4) - baseSecX;
-        int32_t row = kx * sizeXZ;
-        for (int32_t kz = minRelZ; kz <= maxRelZ; ++kz) {
-            int32_t y0 = minYCol[row + kz];
-            if (y0 == INT32_MAX) continue;
-            int32_t y1 = maxYCol[row + kz];
-            if (y0 > y1) continue;
-            int32_t wz = zStart + kz;
-            int32_t lz = wz & 15;
-            int32_t iz = ashr_i32(wz, 4) - baseSecZ;
-            int32_t xzOff = (lz << 4) | lx;
-
-            for (int32_t y = y0; y <= y1; ++y) {
-                int32_t iy = ashr_i32(y, 4) - baseSecY;
-                int32_t slot = (ix * secSpanY + iy) * secSpanZ + iz;
-                uint16_t *flat = secs[slot];
-                if (!flat) {
-                    y = ((ashr_i32(y, 4) + 1) << 4) - 1;
-                    continue;
-                }
-                int32_t ly = y & 15;
-                int32_t index = (ly << 8) | xzOff;
-                uint16_t sid = flat[index];
-
-                uint16_t repl;
-                uint8_t midx;
-                uint32_t mbit;
-                if (sid == t0) {
-                    repl = r0;
-                    midx = m0idx;
-                    mbit = m0bit;
-                } else {
-                    int32_t found = -1;
-                    for (int32_t m = 1; m < matchCount; ++m) {
-                        if (sid == targetSids[m]) {
-                            found = m;
-                            break;
-                        }
-                    }
-                    if (found < 0) continue;
-                    repl = replSids[found];
-                    midx = matchIndices[found];
-                    mbit = UINT32_C(1) << (uint32_t) midx;
-                }
-
-                if (checkAirExposure) {
-                    int32_t doCheck = 1;
-                    if (probabilisticAir) {
-                        float rf = (float) (xoro_next_long(&sLo, &sHi) >> 40) * 5.9604645e-8f;
-                        doCheck = (rf < discardChance) ? 1 : 0;
-                    }
-                    if (doCheck) {
-                        if (lx > 0 && lx < 15 && ly > 0 && ly < 15 && lz > 0 && lz < 15) {
-                            if (airTable[flat[index - 256]]
-                                    || airTable[flat[index + 256]]
-                                    || airTable[flat[index - 16]]
-                                    || airTable[flat[index + 16]]
-                                    || airTable[flat[index - 1]]
-                                    || airTable[flat[index + 1]]) {
-                                continue;
-                            }
-                        } else {
-                            if ((ly > 0 ? (airTable[flat[index - 256]] != 0) : (ore_is_neighbor_air(wx, y - 1, wz, baseSecX, baseSecY, baseSecZ, secSpanX, secSpanY, secSpanZ, secs, secAirState, airTable) != 0))
-                                    || (ly < 15 ? (airTable[flat[index + 256]] != 0) : (ore_is_neighbor_air(wx, y + 1, wz, baseSecX, baseSecY, baseSecZ, secSpanX, secSpanY, secSpanZ, secs, secAirState, airTable) != 0))
-                                    || (lz > 0 ? (airTable[flat[index - 16]] != 0) : (ore_is_neighbor_air(wx, y, wz - 1, baseSecX, baseSecY, baseSecZ, secSpanX, secSpanY, secSpanZ, secs, secAirState, airTable) != 0))
-                                    || (lz < 15 ? (airTable[flat[index + 16]] != 0) : (ore_is_neighbor_air(wx, y, wz + 1, baseSecX, baseSecY, baseSecZ, secSpanX, secSpanY, secSpanZ, secs, secAirState, airTable) != 0))
-                                    || (lx > 0 ? (airTable[flat[index - 1]] != 0) : (ore_is_neighbor_air(wx - 1, y, wz, baseSecX, baseSecY, baseSecZ, secSpanX, secSpanY, secSpanZ, secs, secAirState, airTable) != 0))
-                                    || (lx < 15 ? (airTable[flat[index + 1]] != 0) : (ore_is_neighbor_air(wx + 1, y, wz, baseSecX, baseSecY, baseSecZ, secSpanX, secSpanY, secSpanZ, secs, secAirState, airTable) != 0))) {
-                                continue;
-                            }
-                        }
-                    }
-                }
-
-                flat[index] = repl;
-                if ((usedMask[slot] & mbit) == 0u) {
-                    usedMask[slot] |= mbit;
-                    int32_t uc = outUsedCount[slot];
-                    if (uc < 32) {
-                        outUsedOrder[(slot << 5) + uc] = midx;
-                        outUsedCount[slot] = uc + 1;
-                    }
-                }
-                ++placed;
-            }
-        }
-    }
-
-    if (probabilisticAir) {
-        rngState[0] = (int64_t) sLo;
-        rngState[1] = (int64_t) sHi;
-    }
-    outStatus[0] = placed;
-    outStatus[1] = 0;
-    return 0;
-}
+/* Wave 18C: pillow_lz4_compress_framed moved to SIMD-dispatched pillow_wg264_impl.h / pillow_simd.c */

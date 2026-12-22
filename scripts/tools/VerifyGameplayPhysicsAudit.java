@@ -1411,8 +1411,8 @@ public final class VerifyGameplayPhysicsAudit {
         }
 
         // 6a-4: Same-type, same-count replacement (new ItemStack(STONE, 7) replacing remaining 7 stone)
-        // MUST NOT be mutated to count 8 during either failed insertion OR cancelled InventoryMoveItemEvent
-        // (both pull & push, plus comparator callback during removeItem)!
+        // is what inventory.setContents(inventory.getContents()) does, so the extracted item MUST be returned (count 8)
+        // after both failed insertion and a cancelled InventoryMoveItemEvent (pull & push, plus comparator callbacks).
         try {
             // Pull failed insertion with listener replacing remaining 7 stone with a new ItemStack(STONE, 7)
             TestSimpleContainer sameSrcPull = new TestSimpleContainer(1);
@@ -1429,8 +1429,8 @@ public final class VerifyGameplayPhysicsAudit {
             sameSrcPull.setItem(0, new ItemStack(Items.STONE, 8));
             boolean pullSameFailed = (boolean) tryTake.invoke(null, sameFullDst, sameSrcPull, 0, Direction.DOWN, level);
             check(!pullSameFailed, "Pull into full hopper with same-type/count replacement must fail");
-            check(sameSrcPull.getItem(0) == pullFailedReplacement.get() && sameSrcPull.getItem(0).getCount() == 7,
-                    "Pull failed-insertion rollback MUST NOT grow new ItemStack(STONE, 7) replacement to 8! got=" + sameSrcPull.getItem(0));
+            check(sameSrcPull.getItem(0) == pullFailedReplacement.get() && sameSrcPull.getItem(0).getCount() == 8,
+                    "Pull failed-insertion rollback lost an item after an equal replacement! got=" + sameSrcPull.getItem(0));
             HandlerList.unregisterAll();
 
             // Pull cancelled InventoryMoveItemEvent with listener replacing remaining 7 stone with new ItemStack(STONE, 7)
@@ -1445,8 +1445,8 @@ public final class VerifyGameplayPhysicsAudit {
             sameSrcPull.setItem(0, new ItemStack(Items.STONE, 8));
             boolean pullSameCancelled = (boolean) tryTake.invoke(null, sameEmptyDst, sameSrcPull, 0, Direction.DOWN, level);
             check(!pullSameCancelled, "Cancelled pull with same-type/count replacement must return false");
-            check(sameSrcPull.getItem(0) == pullCancelReplacement.get() && sameSrcPull.getItem(0).getCount() == 7,
-                    "Pull cancelled-event rollback MUST NOT grow new ItemStack(STONE, 7) replacement to 8! got=" + sameSrcPull.getItem(0));
+            check(sameSrcPull.getItem(0) == pullCancelReplacement.get() && sameSrcPull.getItem(0).getCount() == 8,
+                    "Pull cancelled-event rollback lost an item after an equal replacement! got=" + sameSrcPull.getItem(0));
             HandlerList.unregisterAll();
 
             // Comparator callback during ChestBlockEntity.removeItem() (0 listeners) replacing remaining 7 stone with new ItemStack(STONE, 7)
@@ -1469,8 +1469,8 @@ public final class VerifyGameplayPhysicsAudit {
             }
             boolean compSameFailed = (boolean) tryTake.invoke(null, sameCompFullDst, sameCompChest, 0, Direction.DOWN, sameCompLevel);
             check(!compSameFailed && compReplacement.get() != null, "Comparator same-type/count replacement test must run");
-            check(sameCompChest.getItem(0) == compReplacement.get() && sameCompChest.getItem(0).getCount() == 7,
-                    "Comparator replacement rollback MUST NOT grow new ItemStack(STONE, 7) to 8! got=" + sameCompChest.getItem(0));
+            check(sameCompChest.getItem(0) == compReplacement.get() && sameCompChest.getItem(0).getCount() == 8,
+                    "Comparator replacement rollback lost an item after an equal replacement! got=" + sameCompChest.getItem(0));
 
             // Push failed insertion & cancelled event with listener replacing remaining 7 stone with new ItemStack(STONE, 7)
             ServerLevel samePushLevel = newStubLevel();
@@ -1498,8 +1498,8 @@ public final class VerifyGameplayPhysicsAudit {
             sameSrcPush.setItem(0, new ItemStack(Items.STONE, 8));
             boolean pushSameFailed = (boolean) ejectItems.invoke(null, samePushLevel, new BlockPos(0, 65, 0), sameSrcPush);
             check(!pushSameFailed, "Push failed insertion with same-type/count replacement must fail");
-            check(sameSrcPush.getItem(0) == pushFailedReplacement.get() && sameSrcPush.getItem(0).getCount() == 7,
-                    "Push failed-insertion rollback MUST NOT grow new ItemStack(STONE, 7) replacement to 8! got=" + sameSrcPush.getItem(0));
+            check(sameSrcPush.getItem(0) == pushFailedReplacement.get() && sameSrcPush.getItem(0).getCount() == 8,
+                    "Push failed-insertion rollback lost an item after an equal replacement! got=" + sameSrcPush.getItem(0));
             HandlerList.unregisterAll();
 
             AtomicReference<ItemStack> pushCancelReplacement = new AtomicReference<>();
@@ -1512,8 +1512,8 @@ public final class VerifyGameplayPhysicsAudit {
             sameSrcPush.setItem(0, new ItemStack(Items.STONE, 8));
             boolean pushSameCancelled = (boolean) ejectItems.invoke(null, samePushLevel, new BlockPos(0, 65, 0), sameSrcPush);
             check(!pushSameCancelled, "Cancelled push with same-type/count replacement must return false");
-            check(sameSrcPush.getItem(0) == pushCancelReplacement.get() && sameSrcPush.getItem(0).getCount() == 7,
-                    "Push cancelled-event rollback MUST NOT grow new ItemStack(STONE, 7) replacement to 8! got=" + sameSrcPush.getItem(0));
+            check(sameSrcPush.getItem(0) == pushCancelReplacement.get() && sameSrcPush.getItem(0).getCount() == 8,
+                    "Push cancelled-event rollback lost an item after an equal replacement! got=" + sameSrcPush.getItem(0));
         } finally {
             HandlerList.unregisterAll();
         }
@@ -1924,7 +1924,8 @@ public final class VerifyGameplayPhysicsAudit {
             HandlerList.unregisterAll();
         }
 
-        // Case C: Huge plugin result count (Integer.MAX_VALUE) when output has 1 -> must NOT overflow int!
+        // Case C: Huge plugin result count (Integer.MAX_VALUE) when output has 1 -> capped at the largest stack that can be saved.
+        // Refusing it would burn fuel forever, because canBurn() only sees the recipe result.
         try {
             FurnaceBlockEntity furnace = new FurnaceBlockEntity(pos, Blocks.FURNACE.defaultBlockState());
             furnace.setLevel(level);
@@ -1937,9 +1938,28 @@ public final class VerifyGameplayPhysicsAudit {
                 e.setResult(huge);
             });
             boolean burned = (boolean) burnMethod.invoke(null, furnace, ironSmeltRecipe, rawIron, new ItemStack(Items.IRON_INGOT, 1), level, pos);
-            check(!burned, "Furnace burn() must reject Integer.MAX_VALUE result count without int overflow!");
-            check(furnace.getItem(2).getCount() == 1 && furnace.getItem(0).getCount() == 2,
-                    "Overflowing result count must leave furnace unchanged");
+            check(burned, "Furnace burn() must accept an oversized plugin result");
+            check(furnace.getItem(2).getCount() == 99 && furnace.getItem(0).getCount() == 1,
+                    "Oversized result must be capped at 99 and consume one input, got " + furnace.getItem(2) + " and " + furnace.getItem(0));
+        } finally {
+            HandlerList.unregisterAll();
+        }
+
+        // Case C2: a doubled result that no longer fits is stacked as in stock Spigot, but a full slot still stops the furnace.
+        try {
+            for (int existing : new int[]{62, 63, 64}) {
+                FurnaceBlockEntity furnace = new FurnaceBlockEntity(pos, Blocks.FURNACE.defaultBlockState());
+                furnace.setLevel(level);
+                ItemStack rawIron = new ItemStack(Items.RAW_IRON, 2);
+                furnace.setItem(0, rawIron);
+                furnace.setItem(2, new ItemStack(Items.IRON_INGOT, existing));
+                HandlerList.unregisterAll();
+                registerListener(FurnaceSmeltEvent.class, e -> e.setResult(new org.bukkit.inventory.ItemStack(Material.IRON_INGOT, 2)));
+                boolean burned = (boolean) burnMethod.invoke(null, furnace, ironSmeltRecipe, rawIron, new ItemStack(Items.IRON_INGOT, 1), level, pos);
+                int expected = existing == 64 ? 64 : existing + 2;
+                check(burned == (existing < 64) && furnace.getItem(2).getCount() == expected && furnace.getItem(0).getCount() == (burned ? 1 : 2),
+                        "Doubled result on " + existing + " gave " + furnace.getItem(2) + " and " + furnace.getItem(0));
+            }
         } finally {
             HandlerList.unregisterAll();
         }

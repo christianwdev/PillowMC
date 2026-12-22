@@ -162,7 +162,7 @@ try {
     Build-X64   'x86_64-windows-gnu'     'windows-x86_64' 'pillow_simd.dll'     @()
     Build-X64   'x86_64-linux-gnu.2.28'  'linux-x86_64'   'libpillow_simd.so'   @('-lm')
     Build-Arm64 'aarch64-linux-gnu.2.28' 'linux-aarch64'  'libpillow_simd.so'   @('-lm')
-    Build-Arm64 'aarch64-macos'          'macos-aarch64'  'libpillow_simd.dylib' @()
+    Build-Arm64 'aarch64-macos'          'macos-aarch64'  'libpillow_simd.dylib' @('-Wl,-install_name,@rpath/libpillow_simd.dylib') # otherwise the output path is embedded
 } finally {
     Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
 }

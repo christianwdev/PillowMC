@@ -1,0 +1,2463 @@
+diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
+index 7a6dc8397..75d8e02c2 100644
+--- a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
++++ b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
+@@ -5,19 +5,31 @@ import com.google.common.annotations.VisibleForTesting;
+ import com.mojang.logging.LogUtils;
+ import java.io.ByteArrayInputStream;
+ import java.io.ByteArrayOutputStream;
++import java.io.DataInput;
+ import java.io.DataInputStream;
+ import java.io.DataOutputStream;
++import java.io.EOFException;
+ import java.io.IOException;
+ import java.io.InputStream;
+ import java.io.OutputStream;
+ import java.nio.ByteBuffer;
+ import java.nio.IntBuffer;
+ import java.nio.channels.FileChannel;
++import java.nio.charset.StandardCharsets;
+ import java.nio.file.Files;
+ import java.nio.file.LinkOption;
+ import java.nio.file.Path;
+ import java.nio.file.StandardCopyOption;
+ import java.nio.file.StandardOpenOption;
++import java.util.Arrays;
++import java.util.Objects;
++import java.util.concurrent.locks.ReentrantReadWriteLock;
++import java.util.zip.DataFormatException;
++import java.util.zip.Deflater;
++import java.util.zip.Inflater;
++import net.minecraft.nbt.CompoundTag;
++import net.minecraft.nbt.NbtIo;
++import net.minecraft.nbt.NbtAccounter;
+ import net.minecraft.resources.Identifier;
+ import net.minecraft.util.Util;
+ import net.minecraft.util.profiling.jfr.JvmProfiler;
+@@ -38,7 +50,61 @@ public class RegionFile implements AutoCloseable {
+     private static final int EXTERNAL_STREAM_FLAG = 128;
+     private static final int EXTERNAL_CHUNK_THRESHOLD = 256;
+     private static final int CHUNK_NOT_PRESENT = 0;
++
++    // Fork optimization: thread-local reusable buffers + Inflater/Deflater for zero-allocation parallel compression/decompression
++    // PillowMC: scale scratch retention & idle TTL down on <= 1 GiB heaps (512 MiB / Raspberry Pi) so worker pools never crowd live chunks.
++    private static final boolean LOW_HEAP = Runtime.getRuntime().maxMemory() <= 1024L * 1024L * 1024L;
++    private static final int SCRATCH_IDLE_TTL = LOW_HEAP ? 10 : 60;
++    private static final net.minecraft.util.IdleScratch<ReadScratch> READ_SCRATCH = new net.minecraft.util.IdleScratch<>(ReadScratch::new, SCRATCH_IDLE_TTL, ReadScratch::evict);
++    private static final net.minecraft.util.IdleScratch<WriteScratch> WRITE_SCRATCH = new net.minecraft.util.IdleScratch<>(WriteScratch::new, SCRATCH_IDLE_TTL, WriteScratch::evict);
++    // PillowMC Wave 10E: reusable coalesced batch write buffer eliminates 2.2+ GiB of humongous 512 KB byte[] allocs on I/O threads
++    private static final net.minecraft.util.IdleScratch<byte[]> COALESCE_WRITE_SCRATCH = new net.minecraft.util.IdleScratch<>(() -> new byte[(LOW_HEAP ? 64 : 128) * 4096], SCRATCH_IDLE_TTL);
++
++    private static ReadScratch acquireReadScratch() {
++        ReadScratch scratch = READ_SCRATCH.get();
++        if (!scratch.acquire()) {
++            scratch = new ReadScratch();
++            scratch.acquire();
++            READ_SCRATCH.set(scratch);
++        }
++        return scratch;
++    }
++
++    private static WriteScratch acquireWriteScratch() {
++        WriteScratch scratch = WRITE_SCRATCH.get();
++        if (!scratch.acquire()) {
++            scratch = new WriteScratch();
++            scratch.acquire();
++            WRITE_SCRATCH.set(scratch);
++        }
++        return scratch;
++    }
++    static final IOException CLOSED_SENTINEL = new IOException("RegionFile closed") {
++        @Override
++        public Throwable fillInStackTrace() {
++            return this;
++        }
++    };
++
++    private final ReentrantReadWriteLock rwLock = new ReentrantReadWriteLock();
++    private volatile boolean closed;
++    private static final int MAX_CHUNK_BYTES = 128 << 20;
++    private static final int MAX_RETAINED_READ = LOW_HEAP ? (256 << 10) : (1 << 20);
+     private final RegionStorageInfo info;
++    private final boolean sync;
++    private int[] extendedCounts;
++    private final java.util.BitSet corruptSlots = new java.util.BitSet();
++    private boolean headerRepairFailed;
++    // PillowMC: slots rewritten since this region was last copied aside by salvage().
++    private boolean salvageCopied;
++    private final java.util.BitSet rewrittenSinceSalvage = new java.util.BitSet();
++    private volatile boolean needsAutoCompact;
++    // PillowMC: tracks slots that may have an external .mcc file on disk (existing 1-sector slots loaded from disk or external writes).
++    private final java.util.BitSet mayBeExternalSlots = new java.util.BitSet();
++
++    static NbtAccounter chunkAccounter() {
++        return NbtAccounter.create(512L << 20);
++    }
+     private final Path path;
+     private final FileChannel file;
+     private final Path externalFileDir;
+@@ -57,6 +123,7 @@ public class RegionFile implements AutoCloseable {
+         this.header = ByteBuffer.allocateDirect(8192);
+         this.usedSectors = new RegionBitmap();
+         this.info = info;
++        this.sync = sync;
+         this.path = path;
+         this.version = version;
+         if (!Files.isDirectory(externalFileDir, new LinkOption[0])) {
+@@ -73,49 +140,108 @@ public class RegionFile implements AutoCloseable {
+                 this.file = FileChannel.open(path, StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
+             }
+ 
+-            this.usedSectors.force(0, 2);
+-            ((java.nio.Buffer) this.header).position(0); // CraftBukkit - decompile error
+-            int i = this.file.read(this.header, 0L);
+-
+-            if (i != -1) {
+-                if (i != 8192) {
+-                    RegionFile.LOGGER.warn("Region file {} has truncated header: {}", path, i);
++            try {
++                this.loadHeader();
++            } catch (IOException | RuntimeException failure) {
++                try {
++                    this.file.close();
++                } catch (IOException closeFailure) {
++                    failure.addSuppressed(closeFailure);
+                 }
++                throw failure;
++            }
++        }
++    }
+ 
+-                long j = Files.size(path);
+-
+-                for (int k = 0; k < 1024; ++k) {
+-                    int l = this.offsets.get(k);
+-
+-                    if (l != 0) {
+-                        int i1 = getSectorNumber(l);
+-                        int j1 = getNumSectors(l);
+-                        // Spigot start
+-                        if (j1 == 255) {
+-                            // We're maxed out, so we need to read the proper length from the section
+-                            ByteBuffer realLen = ByteBuffer.allocate(4);
+-                            this.file.read(realLen, i1 * 4096);
+-                            j1 = (realLen.getInt(0) + 4) / 4096 + 1;
+-                        }
+-                        // Spigot end
+-
+-                        if (i1 < 2) {
+-                            RegionFile.LOGGER.warn("Region file {} has invalid sector at index: {}; sector {} overlaps with header", new Object[]{path, k, i1});
+-                            this.offsets.put(k, 0);
+-                        } else if (j1 == 0) {
+-                            RegionFile.LOGGER.warn("Region file {} has an invalid sector at index: {}; size has to be > 0", path, k);
+-                            this.offsets.put(k, 0);
+-                        } else if ((long) i1 * 4096L > j) {
+-                            RegionFile.LOGGER.warn("Region file {} has an invalid sector at index: {}; sector {} is out of bounds", new Object[]{path, k, i1});
+-                            this.offsets.put(k, 0);
+-                        } else {
+-                            this.usedSectors.force(i1, j1);
+-                        }
+-                    }
++    private void loadHeader() throws IOException {
++        this.usedSectors.force(0, 2);
++        long length = this.file.size();
++        if (length == 0) return;
++        if (readFully(this.file, this.header.clear(), 0L) != this.header.capacity()) {
++            throw new EOFException("Truncated region header: " + this.path);
++        }
++        java.util.BitSet occupied = new java.util.BitSet();
++        java.util.BitSet overlaps = new java.util.BitSet();
++        for (int slot = 0; slot < 1024; slot++) {
++            int packed = this.offsets.get(slot);
++            if (packed == 0) continue;
++            int sector = getSectorNumber(packed);
++            int count = getNumSectors(packed);
++            if (count == 1) {
++                this.mayBeExternalSlots.set(slot);
++            }
++            long start = (long) sector * SECTOR_BYTES;
++            if (sector < 2 || count == 0 || start >= length) {
++                this.corruptSlots.set(slot);
++                continue;
++            }
++            if (count == 255) {
++                // Spigot uses 255 as an escape for legacy oversized internal records.
++                ByteBuffer size = ByteBuffer.allocate(4);
++                long bytes = readFully(this.file, size, start) == 4 ? 4L + size.getInt(0) : 0;
++                if (bytes < 5 || bytes > MAX_CHUNK_BYTES || bytes > length - start) {
++                    this.corruptSlots.set(slot);
++                    continue;
+                 }
++                count = Math.max(255, sizeToSectors((int) bytes));
++                if (count > 255) {
++                    if (this.extendedCounts == null) this.extendedCounts = new int[1024];
++                    this.extendedCounts[slot] = count;
++                }
++            }
++            if (start + (long) (count - 1) * SECTOR_BYTES >= length) {
++                this.corruptSlots.set(slot);
++                continue;
+             }
++            // Neither owner of an overlapping sector can be trusted. Keep the
++            // union allocated so unrelated saves cannot overwrite either record.
++            for (int bit = occupied.nextSetBit(sector); bit >= 0 && bit < sector + count; bit = occupied.nextSetBit(bit + 1)) {
++                overlaps.set(bit);
++            }
++            occupied.set(sector, sector + count);
++            this.usedSectors.force(sector, count);
++        }
++        if (!overlaps.isEmpty()) {
++            for (int slot = 0; slot < 1024; slot++) {
++                int packed = this.offsets.get(slot);
++                if (packed == 0) continue;
++                int sector = getSectorNumber(packed);
++                int next = overlaps.nextSetBit(sector);
++                if (next >= 0 && next < sector + this.allocationSize(slot, packed)) this.corruptSlots.set(slot);
++            }
++        }
++        if (!this.corruptSlots.isEmpty()) {
++            LOGGER.warn("Quarantined corrupt slots {} in {}", this.corruptSlots, this.path);
++        }
++    }
+ 
++    private int allocateSectors(int count) {
++        // A truncated or out-of-bounds offset may become addressable as the
++        // file grows. Only fence it off when an allocation would reach it.
++        int start = this.usedSectors.allocate(count);
++        for (int slot = this.corruptSlots.nextSetBit(0); slot >= 0; slot = this.corruptSlots.nextSetBit(slot + 1)) {
++            int packed = this.offsets.get(slot);
++            int sector = getSectorNumber(packed);
++            int size = this.allocationSize(slot, packed);
++            if (sector >= 2 && size > 0 && start < sector + size && sector < start + count) {
++                this.usedSectors.free(start, count);
++                this.usedSectors.force(sector, size);
++                start = this.usedSectors.allocate(count);
++                slot = -1;
++            }
+         }
++        return start;
++    }
++
++    private int allocationSize(int slot, int packed) {
++        return this.extendedCounts != null && this.extendedCounts[slot] != 0
++                ? this.extendedCounts[slot] : getNumSectors(packed);
++    }
++
++    private void freePrevious(int slot, int packed) {
++        if (packed == 0) return;
++        this.usedSectors.free(getSectorNumber(packed), this.allocationSize(slot, packed));
++        if (this.extendedCounts != null) this.extendedCounts[slot] = 0;
+     }
+ 
+     public Path getPath() {
+@@ -128,60 +254,180 @@ public class RegionFile implements AutoCloseable {
+         return this.externalFileDir.resolve(s);
+     }
+ 
+-    public synchronized @Nullable DataInputStream getChunkDataInputStream(ChunkPos pos) throws IOException {
+-        int i = this.getOffset(pos);
++    private static int readFully(FileChannel channel, ByteBuffer dst, long position) throws IOException {
++        int total = 0;
++        while (dst.hasRemaining()) {
++            int n = channel.read(dst, position + total);
++            if (n <= 0) {
++                break;
++            }
++            total += n;
++        }
++        return total;
++    }
+ 
+-        if (i == 0) {
+-            return null;
+-        } else {
+-            int j = getSectorNumber(i);
+-            int k = getNumSectors(i);
+-            // Spigot start
+-            if (k == 255) {
+-                ByteBuffer realLen = ByteBuffer.allocate(4);
+-                this.file.read(realLen, j * 4096);
+-                k = (realLen.getInt(0) + 4) / 4096 + 1;
+-            }
+-            // Spigot end
+-            int l = k * 4096;
+-            ByteBuffer bytebuffer = ByteBuffer.allocate(l);
+-
+-            this.file.read(bytebuffer, (long) (j * 4096));
+-            ((java.nio.Buffer) bytebuffer).flip(); // CraftBukkit - decompile error
+-            if (bytebuffer.remaining() < 5) {
+-                RegionFile.LOGGER.error("Chunk {} header is truncated: expected {} but read {}", new Object[]{pos, l, bytebuffer.remaining()});
+-                return null;
++    // PillowMC: loop positional writes until all remaining bytes are written (prevents silent short-write truncation)
++    private static void writeFully(FileChannel channel, ByteBuffer src, long position) throws IOException {
++        long offset = position;
++        while (src.hasRemaining()) {
++            int n = channel.write(src, offset);
++            if (n <= 0) {
++                throw new IOException("Short write to region file at offset " + offset);
++            }
++            offset += n;
++        }
++    }
++
++    private record RecordData(byte version, byte[] bytes, int length, @Nullable DataInputStream external) {}
++
++    // Only a zero offset means absence. Open external streams under the same lock
++    // as the stub read so replacement cannot pair a stub with a different file.
++    private @Nullable RecordData readRecord(ChunkPos pos, @Nullable ReadScratch scratch) throws IOException {
++        this.rwLock.readLock().lock();
++        try {
++            if (this.closed) throw CLOSED_SENTINEL;
++            int packed = this.getOffset(pos);
++            if (packed == 0) return null;
++            int capacity = this.allocationSize(getOffsetIndex(pos), packed) * SECTOR_BYTES;
++            byte[] bytes = scratch == null ? new byte[capacity] : scratch.ensureCompressed(capacity);
++            ByteBuffer buffer = ByteBuffer.wrap(bytes, 0, capacity);
++            int read = readFully(this.file, buffer, (long) getSectorNumber(packed) * SECTOR_BYTES);
++            if (read < CHUNK_HEADER_SIZE) throw new EOFException("Truncated chunk header at " + pos);
++            int declared = buffer.getInt(0);
++            byte version = bytes[4];
++            if (declared < 1 || declared > read - 4) {
++                throw new IOException("Invalid chunk length " + declared + " at " + pos + " (" + read + " bytes read)");
++            }
++            if (isExternalStreamChunk(version)) {
++                if (declared != 1) throw new IOException("Ambiguous external chunk at " + pos);
++                return new RecordData(version, bytes, 0, this.createExternalChunkInputStream(pos, getExternalChunkVersion(version)));
++            }
++            JvmProfiler.INSTANCE.onRegionFileRead(this.info, pos, this.version, declared - 1);
++            return new RecordData(version, bytes, declared - 1, null);
++        } finally {
++            this.rwLock.readLock().unlock();
++        }
++    }
++
++    private DataInputStream openStream(ChunkPos pos, RecordData record) throws IOException {
++        return record.external != null ? record.external : this.createChunkInputStream(pos, record.version,
++                new ByteArrayInputStream(record.bytes, CHUNK_HEADER_SIZE, record.length));
++    }
++
++    public @Nullable CompoundTag readChunkNbt(ChunkPos pos) throws IOException {
++        ReadScratch scratch = acquireReadScratch();
++        try {
++            RecordData record = this.readRecord(pos, scratch);
++            if (record == null) return null;
++            if (scratch.prepare(record)) return NbtIo.read(scratch.dataInput, chunkAccounter());
++            try (DataInputStream stream = this.openStream(pos, record)) {
++                return NbtIo.read(stream, chunkAccounter());
++            }
++        } finally {
++            scratch.release();
++        }
++    }
++
++    public void scanChunkNbt(ChunkPos pos, net.minecraft.nbt.StreamTagVisitor scanner) throws IOException {
++        ReadScratch scratch = acquireReadScratch();
++        try {
++            RecordData record = this.readRecord(pos, scratch);
++            if (record == null) return;
++            if (scratch.prepare(record)) {
++                NbtIo.parse(scratch.dataInput, scanner, chunkAccounter());
+             } else {
+-                int i1 = bytebuffer.getInt();
+-                byte b0 = bytebuffer.get();
++                try (DataInputStream stream = this.openStream(pos, record)) {
++                    NbtIo.parse(stream, scanner, chunkAccounter());
++                }
++            }
++        } finally {
++            scratch.release();
++        }
++    }
+ 
+-                if (i1 == 0) {
+-                    RegionFile.LOGGER.warn("Chunk {} is allocated, but stream is missing", pos);
+-                    return null;
+-                } else {
+-                    int j1 = i1 - 1;
++    public record DirectReadResult(@Nullable SerializableChunkData direct, @Nullable CompoundTag fallback) {}
+ 
+-                    if (isExternalStreamChunk(b0)) {
+-                        if (j1 != 0) {
+-                            RegionFile.LOGGER.warn("Chunk has both internal and external streams");
+-                        }
++    public @Nullable DirectReadResult readChunkDirect(ChunkPos pos, net.minecraft.world.level.LevelHeightAccessor levelHeight, net.minecraft.world.level.chunk.PalettedContainerFactory containerFactory, int targetVersion) throws IOException {
++        ReadScratch scratch = acquireReadScratch();
++        try {
++            RecordData record = this.readRecord(pos, scratch);
++            if (record == null) return null;
++            if (scratch.prepare(record)) {
++                return decodeDirectOrFallback(scratch.dataInput, levelHeight, containerFactory, targetVersion);
++            }
++            try (DataInputStream stream = this.openStream(pos, record)) {
++                return new DirectReadResult(null, NbtIo.read(stream, chunkAccounter()));
++            }
++        } finally {
++            scratch.release();
++        }
++    }
+ 
+-                        return this.createExternalChunkInputStream(pos, getExternalChunkVersion(b0));
+-                    } else if (j1 > bytebuffer.remaining()) {
+-                        RegionFile.LOGGER.error("Chunk {} stream is truncated: expected {} but read {}", new Object[]{pos, j1, bytebuffer.remaining()});
+-                        return null;
+-                    } else if (j1 < 0) {
+-                        RegionFile.LOGGER.error("Declared size {} of chunk {} is negative", i1, pos);
+-                        return null;
+-                    } else {
+-                        JvmProfiler.INSTANCE.onRegionFileRead(this.info, pos, this.version, j1);
+-                        return this.createChunkInputStream(pos, b0, createStream(bytebuffer, j1));
+-                    }
++    private static DirectReadResult decodeDirectOrFallback(FastByteArrayDataInput input, net.minecraft.world.level.LevelHeightAccessor levelHeight, net.minecraft.world.level.chunk.PalettedContainerFactory containerFactory, int targetVersion) throws IOException {
++        int start = input.pos;
++        SerializableChunkData direct = FastChunkDeserializer.readChunkDirect(input, levelHeight, containerFactory, targetVersion);
++        if (direct != null) {
++            return new DirectReadResult(direct, null);
++        }
++        input.pos = start;
++        return new DirectReadResult(null, NbtIo.read(input, chunkAccounter()));
++    }
++
++    /**
++     * PillowMC: inflate a precompressed chunk record (4-byte len + 1-byte version + deflate payload) back into CompoundTag.
++     */
++    public static @Nullable CompoundTag decompressPrecompressedChunk(byte[] precompressed) throws IOException {
++        if (precompressed.length < 5) {
++            throw new IOException("Truncated precompressed chunk buffer: " + precompressed.length);
++        }
++        ReadScratch scratch = acquireReadScratch();
++        try {
++            byte version = precompressed[4] == 0 ? 2 : precompressed[4];
++            if (scratch.prepare(new RecordData(version, precompressed, precompressed.length - 5, null))) {
++                return NbtIo.read(scratch.dataInput, chunkAccounter());
++            }
++            if (version == 4) {
++                try (DataInputStream stream = new DataInputStream(RegionFileVersion.VERSION_LZ4.wrap(
++                        new ByteArrayInputStream(precompressed, CHUNK_HEADER_SIZE, precompressed.length - CHUNK_HEADER_SIZE)))) {
++                    return NbtIo.read(stream, chunkAccounter());
++                }
++            }
++            throw new IOException("Unsupported precompressed chunk version: " + (precompressed[4] & 0xFF));
++        } finally {
++            scratch.release();
++        }
++    }
++
++    /**
++     * PillowMC: inflate a precompressed chunk record directly into SerializableChunkData (or fallback CompoundTag).
++     */
++    public static DirectReadResult decompressPrecompressedChunkDirect(byte[] precompressed, net.minecraft.world.level.LevelHeightAccessor levelHeight, net.minecraft.world.level.chunk.PalettedContainerFactory containerFactory, int targetVersion) throws IOException {
++        if (precompressed.length < 5) {
++            throw new IOException("Truncated precompressed chunk buffer: " + precompressed.length);
++        }
++        ReadScratch scratch = acquireReadScratch();
++        try {
++            byte version = precompressed[4] == 0 ? 2 : precompressed[4];
++            if (scratch.prepare(new RecordData(version, precompressed, precompressed.length - 5, null))) {
++                return decodeDirectOrFallback(scratch.dataInput, levelHeight, containerFactory, targetVersion);
++            }
++            if (version == 4) {
++                try (DataInputStream stream = new DataInputStream(RegionFileVersion.VERSION_LZ4.wrap(
++                        new ByteArrayInputStream(precompressed, CHUNK_HEADER_SIZE, precompressed.length - CHUNK_HEADER_SIZE)))) {
++                    return new DirectReadResult(null, NbtIo.read(stream, chunkAccounter()));
+                 }
+             }
++            throw new IOException("Unsupported precompressed chunk version: " + (precompressed[4] & 0xFF));
++        } finally {
++            scratch.release();
+         }
+     }
+ 
++    public @Nullable DataInputStream getChunkDataInputStream(ChunkPos pos) throws IOException {
++        RecordData record = this.readRecord(pos, null);
++        return record == null ? null : this.openStream(pos, record);
++    }
++
+     private static int getTimestamp() {
+         return (int) (Util.getEpochMillis() / 1000L);
+     }
+@@ -191,46 +437,27 @@ public class RegionFile implements AutoCloseable {
+     }
+ 
+     private static byte getExternalChunkVersion(byte version) {
+-        return (byte) (version & -129);
++        return (byte) (version & 0x7f);
+     }
+ 
+-    private @Nullable DataInputStream createChunkInputStream(ChunkPos pos, byte versionId, InputStream chunkStream) throws IOException {
+-        RegionFileVersion regionfileversion = RegionFileVersion.fromId(versionId);
+-
+-        if (regionfileversion == RegionFileVersion.VERSION_CUSTOM) {
+-            String s = (new DataInputStream(chunkStream)).readUTF();
+-            Identifier identifier = Identifier.tryParse(s);
+-
+-            if (identifier != null) {
+-                RegionFile.LOGGER.error("Unrecognized custom compression {}", identifier);
+-                return null;
+-            } else {
+-                RegionFile.LOGGER.error("Invalid custom compression id {}", s);
+-                return null;
+-            }
+-        } else if (regionfileversion == null) {
+-            RegionFile.LOGGER.error("Chunk {} has invalid chunk stream version {}", pos, versionId);
+-            return null;
+-        } else {
+-            return new DataInputStream(regionfileversion.wrap(chunkStream));
++    private DataInputStream createChunkInputStream(ChunkPos pos, byte versionId, InputStream stream) throws IOException {
++        RegionFileVersion compression = RegionFileVersion.fromId(versionId);
++        if (compression == null || compression == RegionFileVersion.VERSION_CUSTOM) {
++            throw new IOException("Unsupported chunk compression " + versionId + " at " + pos);
+         }
++        return new DataInputStream(compression.wrap(stream));
+     }
+ 
+-    private @Nullable DataInputStream createExternalChunkInputStream(ChunkPos pos, byte versionId) throws IOException {
+-        Path path = this.getExternalChunkPath(pos);
+-
+-        if (!Files.isRegularFile(path, new LinkOption[0])) {
+-            RegionFile.LOGGER.error("External chunk path {} is not file", path);
+-            return null;
+-        } else {
+-            return this.createChunkInputStream(pos, versionId, Files.newInputStream(path));
++    private DataInputStream createExternalChunkInputStream(ChunkPos pos, byte versionId) throws IOException {
++        InputStream stream = Files.newInputStream(this.getExternalChunkPath(pos));
++        try {
++            return this.createChunkInputStream(pos, versionId, stream);
++        } catch (IOException | RuntimeException failure) {
++            stream.close();
++            throw failure;
+         }
+     }
+ 
+-    private static ByteArrayInputStream createStream(ByteBuffer buffer, int length) {
+-        return new ByteArrayInputStream(buffer.array(), buffer.position(), length);
+-    }
+-
+     private int packSectorOffset(int index, int size) {
+         return index << 8 | size;
+     }
+@@ -244,117 +471,251 @@ public class RegionFile implements AutoCloseable {
+     }
+ 
+     private static int sizeToSectors(int size) {
+-        return (size + 4096 - 1) / 4096;
++        return Math.ceilDiv(size, SECTOR_BYTES);
+     }
+ 
+-    public boolean doesChunkExist(ChunkPos pos) {
+-        int i = this.getOffset(pos);
++    public boolean doesChunkExist(ChunkPos pos) throws IOException {
++        this.rwLock.readLock().lock();
++        try {
++            if (this.closed) throw CLOSED_SENTINEL;
++            int packed = this.getOffset(pos);
++            if (packed == 0) return false;
++            long start = (long) getSectorNumber(packed) * SECTOR_BYTES;
++            ByteBuffer prefix = ByteBuffer.allocate(CHUNK_HEADER_SIZE);
++            if (readFully(this.file, prefix, start) != CHUNK_HEADER_SIZE) throw new EOFException("Truncated record at " + pos);
++            int length = prefix.getInt(0);
++            byte version = prefix.get(4);
++            boolean external = isExternalStreamChunk(version);
++            RegionFileVersion compression = RegionFileVersion.fromId(getExternalChunkVersion(version));
++            if (compression == null || compression == RegionFileVersion.VERSION_CUSTOM
++                    || length < 1 || length + 4L > (long) this.allocationSize(getOffsetIndex(pos), packed) * SECTOR_BYTES
++                    || length + 4L > this.file.size() - start
++                    || (external && (length != 1 || !Files.isRegularFile(this.getExternalChunkPath(pos))))) {
++                throw new IOException("Invalid region record at " + pos);
++            }
++            return true;
++        } finally {
++            this.rwLock.readLock().unlock();
++        }
++    }
+ 
+-        if (i == 0) {
+-            return false;
+-        } else {
+-            int j = getSectorNumber(i);
+-            int k = getNumSectors(i);
+-            ByteBuffer bytebuffer = ByteBuffer.allocate(5);
++    public DataOutputStream getChunkDataOutputStream(ChunkPos pos) throws IOException {
++        this.checkSlot(getOffsetIndex(pos));
++        return new DataOutputStream(this.version.wrap((OutputStream) (new RegionFile.ChunkBuffer(pos))));
++    }
+ 
+-            try {
+-                this.file.read(bytebuffer, (long) (j * 4096));
+-                ((java.nio.Buffer) bytebuffer).flip(); // CraftBukkit - decompile error
+-                if (bytebuffer.remaining() != 5) {
+-                    return false;
+-                } else {
+-                    int l = bytebuffer.getInt();
+-                    byte b0 = bytebuffer.get();
++    public void flush() throws IOException {
++        this.rwLock.writeLock().lock();
++        try {
++            this.file.force(true);
++            if (!this.closed) {
++                this.truncateTrailingSectorsLocked();
++            }
++        } finally {
++            this.rwLock.writeLock().unlock();
++        }
++    }
+ 
+-                    if (isExternalStreamChunk(b0)) {
+-                        if (!RegionFileVersion.isValidVersion(getExternalChunkVersion(b0))) {
+-                            return false;
+-                        }
++    public void clear(ChunkPos pos) throws IOException {
++        this.replace(pos, null);
++    }
+ 
+-                        if (!Files.isRegularFile(this.getExternalChunkPath(pos), new LinkOption[0])) {
+-                            return false;
+-                        }
+-                    } else {
+-                        if (!RegionFileVersion.isValidVersion(b0)) {
+-                            return false;
+-                        }
++    protected void write(ChunkPos pos, ByteBuffer data) throws IOException {
++        this.replace(pos, data);
++    }
+ 
+-                        if (l == 0) {
+-                            return false;
++    private void replace(ChunkPos pos, @Nullable ByteBuffer data) throws IOException {
++        this.rwLock.writeLock().lock();
++        try {
++            if (this.closed) throw CLOSED_SENTINEL;
++            int slot = getOffsetIndex(pos);
++            int old = this.getOffset(pos);
++            if (old == 0 && data == null) {
++                if (this.mayBeExternalSlots.get(slot)) {
++                    this.cleanupObsoleteExternalLocked(pos, slot);
++                }
++                return;
++            }
++            int timestamp = this.timestamps.get(slot);
++            int count = data == null ? 0 : sizeToSectors(data.remaining());
++            boolean external = count >= EXTERNAL_CHUNK_THRESHOLD;
++            if (external) count = 1;
++            int sector = count == 0 ? 0 : this.allocateSectors(count);
++            boolean staged = false;
++            Path destination = null;
++            Path backup = null;
++            boolean installed = false;
++            try {
++                if (sector > 0xffffff) throw new IOException("Region sector offset overflow");
++                if (data != null) {
++                    writeFully(this.file, external ? this.createExternalStub() : data, (long) sector * SECTOR_BYTES);
++                    if (external) {
++                        destination = this.getExternalChunkPath(pos);
++                        if (Files.isRegularFile(destination)) {
++                            backup = Files.createTempFile(this.externalFileDir, "old", ".mcc");
++                            Files.copy(destination, backup, StandardCopyOption.REPLACE_EXISTING);
+                         }
+-
+-                        int i1 = l - 1;
+-
+-                        if (i1 < 0 || i1 > 4096 * k) {
+-                            return false;
++                        this.writeToExternalFile(destination, data);
++                        installed = true;
++                    }
++                }
++                staged = true;
++                this.offsets.put(slot, this.packSectorOffset(sector, count));
++                this.timestamps.put(slot, getTimestamp());
++                this.rewrittenSinceSalvage.set(slot);
++                this.writeHeader();
++            } catch (IOException | RuntimeException failure) {
++                boolean restored = !staged;
++                if (staged) {
++                    this.offsets.put(slot, old);
++                    this.timestamps.put(slot, timestamp);
++                    try {
++                        this.writeHeader();
++                        restored = true;
++                    } catch (IOException | RuntimeException restoreFailure) {
++                        this.headerRepairFailed = true;
++                        failure.addSuppressed(restoreFailure);
++                    }
++                }
++                // As with batch writes, quarantine sectors if even the repair write failed.
++                if (restored && count != 0) this.usedSectors.free(sector, count);
++                if (installed) {
++                    try {
++                        if (backup == null) Files.deleteIfExists(destination);
++                        else {
++                            moveReplacing(backup, destination);
++                            this.mayBeExternalSlots.set(slot);
+                         }
++                    } catch (IOException restoreFailure) {
++                        this.mayBeExternalSlots.set(slot);
++                        failure.addSuppressed(restoreFailure);
+                     }
+-
+-                    return true;
++                } else if (backup != null) {
++                    deleteObsolete(backup);
+                 }
+-            } catch (IOException ioexception) {
+-                return false;
++                throw failure;
+             }
++            this.freePrevious(slot, old);
++            if (old != 0 && this.sync) {
++                this.truncateTrailingSectorsLocked();
++            }
++            if (backup != null) deleteObsolete(backup);
++            if (external) {
++                this.mayBeExternalSlots.set(slot);
++            } else if (this.mayBeExternalSlots.get(slot)) {
++                this.cleanupObsoleteExternalLocked(pos, slot);
++            }
++        } finally {
++            this.rwLock.writeLock().unlock();
+         }
+     }
+ 
+-    public DataOutputStream getChunkDataOutputStream(ChunkPos pos) throws IOException {
+-        return new DataOutputStream(this.version.wrap((OutputStream) (new RegionFile.ChunkBuffer(pos))));
++    /**
++     * PillowMC: copies the region (and any external record) aside, then marks an unreadable chunk absent so it can be
++     * regenerated and saved again. If the copy cannot be made, this throws and leaves the damaged record untouched.
++     */
++    void salvage(ChunkPos pos) throws IOException {
++        this.rwLock.writeLock().lock();
++        try {
++            if (this.closed) throw CLOSED_SENTINEL;
++            int slot = getOffsetIndex(pos);
++            int packed = this.offsets.get(slot);
++            if (packed == 0) return;
++            if (this.headerRepairFailed) {
++                throw new IOException("The header of " + this.path + " could not be restored after a failed write, so records in it cannot be replaced safely");
++            }
++            if (!this.salvageCopied || this.rewrittenSinceSalvage.get(slot)) {
++                Path copy = copyAside(this.path);
++                this.salvageCopied = true;
++                this.rewrittenSinceSalvage.clear();
++                LOGGER.error("Unreadable data in {}. The original file was copied to {} before any chunk is replaced", this.path, copy);
++            }
++            Path external = this.getExternalChunkPath(pos);
++            if (this.mayBeExternalSlots.get(slot) && Files.isRegularFile(external)) {
++                LOGGER.error("External record for chunk {} was copied to {}", pos, copyAside(external));
++            }
++            LOGGER.error("Discarding unreadable {} record for chunk {} in {}", this.info.type(), pos, this.path);
++            if (!this.corruptSlots.get(slot)) {
++                this.replace(pos, null);
++                return;
++            }
++            int timestamp = this.timestamps.get(slot);
++            try {
++                this.offsets.put(slot, 0);
++                this.timestamps.put(slot, 0);
++                this.writeHeader();
++            } catch (IOException | RuntimeException failure) {
++                this.offsets.put(slot, packed);
++                this.timestamps.put(slot, timestamp);
++                try {
++                    this.writeHeader();
++                } catch (IOException | RuntimeException restoreFailure) {
++                    this.headerRepairFailed = true;
++                    failure.addSuppressed(restoreFailure);
++                }
++                throw failure;
++            }
++            // Sectors stay reserved until reopen: an overlapping slot may still own them.
++            this.corruptSlots.clear(slot);
++            if (this.extendedCounts != null) this.extendedCounts[slot] = 0;
++            if (this.mayBeExternalSlots.get(slot)) this.cleanupObsoleteExternalLocked(pos, slot);
++        } finally {
++            this.rwLock.writeLock().unlock();
++        }
+     }
+ 
+-    public void flush() throws IOException {
+-        this.file.force(true);
++    static Path corruptCopyPath(Path source) {
++        String prefix = source.getFileName() + ".corrupt-" + System.currentTimeMillis();
++        Path target = source.resolveSibling(prefix);
++        for (int i = 1; Files.exists(target, LinkOption.NOFOLLOW_LINKS); ++i) target = source.resolveSibling(prefix + "-" + i);
++        return target;
+     }
+ 
+-    public void clear(ChunkPos pos) throws IOException {
+-        int i = getOffsetIndex(pos);
+-        int j = this.offsets.get(i);
+-
+-        if (j != 0) {
+-            this.offsets.put(i, 0);
+-            this.timestamps.put(i, getTimestamp());
+-            this.writeHeader();
+-            Files.deleteIfExists(this.getExternalChunkPath(pos));
+-            this.usedSectors.free(getSectorNumber(j), getNumSectors(j));
++    private static Path copyAside(Path source) throws IOException {
++        Path target = corruptCopyPath(source);
++        try {
++            Files.copy(source, target);
++            try (FileChannel channel = FileChannel.open(target, StandardOpenOption.WRITE)) {
++                channel.force(true);
++            }
++            return target;
++        } catch (IOException | RuntimeException failure) {
++            try {
++                Files.deleteIfExists(target);
++            } catch (IOException cleanupFailure) {
++                failure.addSuppressed(cleanupFailure);
++            }
++            throw failure;
+         }
+     }
+ 
+-    protected synchronized void write(ChunkPos pos, ByteBuffer data) throws IOException {
+-        int i = getOffsetIndex(pos);
+-        int j = this.offsets.get(i);
+-        int k = getSectorNumber(j);
+-        int l = getNumSectors(j);
+-        int i1 = data.remaining();
+-        int j1 = sizeToSectors(i1);
+-        int k1;
+-        RegionFile.CommitOp regionfile_commitop;
+-
+-        if (j1 >= 256) {
+-            Path path = this.getExternalChunkPath(pos);
+-
+-            RegionFile.LOGGER.warn("Saving oversized chunk {} ({} bytes} to external file {}", new Object[]{pos, i1, path});
+-            j1 = 1;
+-            k1 = this.usedSectors.allocate(j1);
+-            regionfile_commitop = this.writeToExternalFile(path, data);
+-            ByteBuffer bytebuffer1 = this.createExternalStub();
+-
+-            this.file.write(bytebuffer1, (long) (k1 * 4096));
+-        } else {
+-            k1 = this.usedSectors.allocate(j1);
+-            regionfile_commitop = () -> {
+-                Files.deleteIfExists(this.getExternalChunkPath(pos));
+-            };
+-            this.file.write(data, (long) (k1 * 4096));
++    private void cleanupObsoleteExternalLocked(ChunkPos pos, int slot) {
++        Path extPath = this.getExternalChunkPath(pos);
++        if (!Files.exists(extPath)) {
++            this.mayBeExternalSlots.clear(slot);
++            return;
+         }
+-
+-        this.offsets.put(i, this.packSectorOffset(k1, j1));
+-        this.timestamps.put(i, getTimestamp());
+-        this.writeHeader();
+-        regionfile_commitop.run();
+-        if (k != 0) {
+-            this.usedSectors.free(k, l);
++        if (!this.sync) {
++            try {
++                this.file.force(false);
++            } catch (IOException error) {
++                LOGGER.warn("Unable to sync region header before removing obsolete external chunk {}", extPath, error);
++                return;
++            }
+         }
++        if (deleteObsolete(extPath)) {
++            this.mayBeExternalSlots.clear(slot);
++        }
++    }
+ 
++    private static boolean deleteObsolete(Path path) {
++        try {
++            Files.deleteIfExists(path);
++            return true;
++        } catch (IOException error) {
++            LOGGER.warn("Unable to remove obsolete external chunk {}", path, error);
++            return false;
++        }
+     }
+ 
+     private ByteBuffer createExternalStub() {
+@@ -366,30 +727,63 @@ public class RegionFile implements AutoCloseable {
+         return bytebuffer;
+     }
+ 
+-    private RegionFile.CommitOp writeToExternalFile(Path path, ByteBuffer data) throws IOException {
+-        Path path1 = Files.createTempFile(this.externalFileDir, "tmp", (String) null);
+-
+-        try (FileChannel filechannel = FileChannel.open(path1, StandardOpenOption.CREATE, StandardOpenOption.WRITE)) {
+-            ((java.nio.Buffer) data).position(5); // CraftBukkit - decompile error
+-            filechannel.write(data);
++    private static void moveReplacing(Path source, Path destination) throws IOException {
++        try {
++            Files.move(source, destination, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
++        } catch (java.nio.file.AtomicMoveNotSupportedException unsupported) {
++            Files.move(source, destination, StandardCopyOption.REPLACE_EXISTING);
+         }
++    }
+ 
+-        return () -> {
+-            Files.move(path1, path, StandardCopyOption.REPLACE_EXISTING);
+-        };
++    private void writeToExternalFile(Path path, ByteBuffer data) throws IOException {
++        Path temp = Files.createTempFile(this.externalFileDir, "chunk", ".tmp");
++        try {
++            try (FileChannel channel = FileChannel.open(temp, StandardOpenOption.WRITE)) {
++                data.position(data.position() + CHUNK_HEADER_SIZE);
++                writeFully(channel, data, 0L);
++                channel.force(true);
++            }
++            moveReplacing(temp, path);
++        } finally {
++            deleteObsolete(temp);
++        }
+     }
+ 
+     private void writeHeader() throws IOException {
+         ((java.nio.Buffer) this.header).position(0); // CraftBukkit - decompile error
+-        this.file.write(this.header, 0L);
++        writeFully(this.file, this.header, 0L);
++    }
++
++    private void checkSlot(int slot) throws IOException {
++        if (this.corruptSlots.get(slot)) throw new IOException("Corrupt region slot " + slot + " in " + this.path);
+     }
+ 
+-    private int getOffset(ChunkPos pos) {
+-        return this.offsets.get(getOffsetIndex(pos));
++    private int getOffset(ChunkPos pos) throws IOException {
++        int slot = getOffsetIndex(pos);
++        this.checkSlot(slot);
++        return this.offsets.get(slot);
++    }
++
++    public boolean hasChunk(ChunkPos pos) throws IOException {
++        this.rwLock.readLock().lock();
++        try {
++            if (this.closed) throw CLOSED_SENTINEL;
++            return this.getOffset(pos) != 0;
++        } finally {
++            this.rwLock.readLock().unlock();
++        }
+     }
+ 
+-    public boolean hasChunk(ChunkPos pos) {
+-        return this.getOffset(pos) != 0;
++    // PillowMC: non-blocking absence probe (returns true only if lock acquired immediately and offset == 0).
++    boolean tryIsChunkAbsent(ChunkPos pos) {
++        if (!this.rwLock.readLock().tryLock()) {
++            return false;
++        }
++        try {
++            return !this.closed && this.offsets.get(getOffsetIndex(pos)) == 0;
++        } finally {
++            this.rwLock.readLock().unlock();
++        }
+     }
+ 
+     private static int getOffsetIndex(ChunkPos pos) {
+@@ -397,21 +791,63 @@ public class RegionFile implements AutoCloseable {
+     }
+ 
+     public void close() throws IOException {
++        this.rwLock.writeLock().lock();
+         try {
+-            this.padToFullSector();
+-        } finally {
++            if (this.closed) {
++                return;
++            }
++            this.closed = true;
+             try {
+                 this.file.force(true);
++                this.truncateTrailingSectorsLocked();
++                this.padToFullSector();
++                this.checkAutoCompactOnCloseLocked();
+             } finally {
+-                this.file.close();
++                try {
++                    this.file.force(true);
++                } finally {
++                    this.file.close();
++                }
++            }
++        } finally {
++            this.rwLock.writeLock().unlock();
++        }
++    }
++
++    private void checkAutoCompactOnCloseLocked() {
++        int threshold = org.spigotmc.PillowConfig.autoCompactSlackPercent();
++        if (threshold <= 0 || !this.corruptSlots.isEmpty() || this.headerRepairFailed) {
++            return;
++        }
++        try {
++            long fileBytes = this.file.size();
++            long fileSectors = fileBytes / SECTOR_BYTES;
++            if (fileSectors < 64L) {
++                return;
+             }
++            long liveSectors = 2L;
++            for (int slot = 0; slot < 1024; ++slot) {
++                int packed = this.offsets.get(slot);
++                if (packed != 0) {
++                    liveSectors += this.allocationSize(slot, packed);
++                }
++            }
++            if (fileSectors > liveSectors && (fileSectors - liveSectors) * 100L >= fileSectors * threshold) {
++                this.needsAutoCompact = true;
++            }
++        } catch (IOException | UnsupportedOperationException ignored) {
+         }
++    }
+ 
++    boolean consumeNeedsAutoCompact() {
++        boolean v = this.needsAutoCompact;
++        this.needsAutoCompact = false;
++        return v;
+     }
+ 
+     private void padToFullSector() throws IOException {
+-        int i = (int) this.file.size();
+-        int j = sizeToSectors(i) * 4096;
++        long i = this.file.size();
++        long j = Math.ceilDiv(i, SECTOR_BYTES) * SECTOR_BYTES;
+ 
+         if (i != j) {
+             ByteBuffer bytebuffer = RegionFile.PADDING_BUFFER.duplicate();
+@@ -419,7 +855,202 @@ public class RegionFile implements AutoCloseable {
+             ((java.nio.Buffer) bytebuffer).position(0); // CraftBukkit - decompile error
+             this.file.write(bytebuffer, (long) (j - 1));
+         }
++    }
++
++    /**
++     * PillowMC: reclaims trailing unused Anvil sectors after header publication & freeing old allocations.
++     * Never truncates if corrupt slots or a failed header repair quarantined sectors.
++     */
++    private void truncateTrailingSectorsLocked() {
++        if (!org.spigotmc.PillowConfig.autoTruncateRegions() || !this.corruptSlots.isEmpty() || this.headerRepairFailed) {
++            return;
++        }
++        try {
++            long currentSize = this.file.size();
++            if (currentSize <= 8192L) {
++                return;
++            }
++            int maxEnd = 2;
++            for (int slot = 0; slot < 1024; ++slot) {
++                int packed = this.offsets.get(slot);
++                if (packed != 0) {
++                    int end = getSectorNumber(packed) + this.allocationSize(slot, packed);
++                    if (end > maxEnd) {
++                        maxEnd = end;
++                    }
++                }
++            }
++            long targetBytes = (long) maxEnd * SECTOR_BYTES;
++            if (currentSize > targetBytes) {
++                this.file.truncate(targetBytes);
++            }
++        } catch (IOException error) {
++            // Trailing-sector truncation is strictly best-effort after durable header publication; never fail a committed write, flush, or close.
++            LOGGER.warn("Failed best-effort trailing-sector truncation for {}", this.path, error);
++        } catch (UnsupportedOperationException ignored) {
++            // Channel does not support truncate (e.g. virtual/test channel); safe to ignore.
++        }
++    }
++
++    public record CompactFileResult(boolean compacted, boolean skippedCorrupt, long bytesBefore, long bytesAfter, int liveChunks) {}
++
++    /**
++     * PillowMC: crash-safe offline/closed-handle defragmenter for a single Anvil .mca region file.
++     * Writes all valid live chunk payloads contiguously starting at sector 2 into a sibling temp file,
++     * fsyncs the temp file, and atomically replaces the original .mca. Corrupt or overlapping files are left untouched.
++     */
++    public static CompactFileResult compactFile(Path mcaPath) throws IOException {
++        if (!Files.isRegularFile(mcaPath)) {
++            return new CompactFileResult(false, false, 0L, 0L, 0);
++        }
++        long oldSize;
++        try {
++            oldSize = Files.size(mcaPath);
++        } catch (java.nio.file.NoSuchFileException missing) {
++            return new CompactFileResult(false, false, 0L, 0L, 0);
++        }
++        if (oldSize < 8192L) {
++            return new CompactFileResult(false, oldSize > 0L, oldSize, oldSize, 0);
++        }
++
++        int[] slotSectors = new int[1024];
++        int[] slotCounts = new int[1024];
++        int[] slotTimestamps = new int[1024];
++        int liveChunks = 0;
++        long totalLiveSectors = 2L;
++
++        try (FileChannel in = FileChannel.open(mcaPath, StandardOpenOption.READ)) {
++            oldSize = in.size();
++            if (oldSize < 8192L) {
++                return new CompactFileResult(false, oldSize > 0L, oldSize, oldSize, 0);
++            }
++            ByteBuffer hdr = ByteBuffer.allocate(8192);
++            if (readFully(in, hdr, 0L) != 8192) {
++                return new CompactFileResult(false, true, oldSize, oldSize, 0);
++            }
++            ((java.nio.Buffer) hdr).flip();
++            IntBuffer offBuf = hdr.asIntBuffer();
++            java.util.BitSet occupied = new java.util.BitSet();
++            ByteBuffer recHdr = ByteBuffer.allocate(CHUNK_HEADER_SIZE);
++            for (int slot = 0; slot < 1024; ++slot) {
++                int packed = offBuf.get(slot);
++                slotTimestamps[slot] = offBuf.get(1024 + slot);
++                if (packed == 0) {
++                    continue;
++                }
++                int sector = getSectorNumber(packed);
++                int count = getNumSectors(packed);
++                long start = (long) sector * SECTOR_BYTES;
++                if (sector < 2 || count == 0 || start >= oldSize) {
++                    return new CompactFileResult(false, true, oldSize, oldSize, 0);
++                }
++                // Validate every live chunk's 5-byte record header (compression version, declared length, sector fit, and EOF bounds)
++                // so truncated, oversized, or corrupt ordinary records are never silently zero-padded or discarded.
++                recHdr.clear();
++                if (readFully(in, recHdr, start) != CHUNK_HEADER_SIZE) {
++                    return new CompactFileResult(false, true, oldSize, oldSize, 0);
++                }
++                int declaredLen = recHdr.getInt(0);
++                byte verByte = recHdr.get(4);
++                boolean external = isExternalStreamChunk(verByte);
++                RegionFileVersion compression = RegionFileVersion.fromId(getExternalChunkVersion(verByte));
++                long totalRecordBytes = 4L + (long) declaredLen;
++                if (compression == null || compression == RegionFileVersion.VERSION_CUSTOM
++                        || declaredLen < 1 || (external && declaredLen != 1)
++                        || totalRecordBytes > MAX_CHUNK_BYTES || totalRecordBytes > oldSize - start) {
++                    return new CompactFileResult(false, true, oldSize, oldSize, 0);
++                }
++                if (count == 255) {
++                    count = Math.max(255, sizeToSectors((int) totalRecordBytes));
++                } else if (totalRecordBytes > (long) count * SECTOR_BYTES) {
++                    return new CompactFileResult(false, true, oldSize, oldSize, 0);
++                }
++                if (start + (long) (count - 1) * SECTOR_BYTES >= oldSize) {
++                    return new CompactFileResult(false, true, oldSize, oldSize, 0);
++                }
++                int existing = occupied.nextSetBit(sector);
++                if (existing >= 0 && existing < sector + count) {
++                    return new CompactFileResult(false, true, oldSize, oldSize, 0);
++                }
++                occupied.set(sector, sector + count);
++                slotSectors[slot] = sector;
++                slotCounts[slot] = count;
++                liveChunks++;
++                totalLiveSectors += count;
++            }
++
++            if (totalLiveSectors > 0xffffffL) {
++                return new CompactFileResult(false, true, oldSize, oldSize, liveChunks);
++            }
++            long targetBytes = totalLiveSectors * SECTOR_BYTES;
++            if (oldSize <= targetBytes) {
++                return new CompactFileResult(false, false, oldSize, oldSize, liveChunks);
++            }
+ 
++            // Replace the file a symbolic link points to, not the link.
++            Path realPath = mcaPath.toRealPath();
++            Path tmp = Files.createTempFile(realPath.getParent(), realPath.getFileName().toString() + ".", ".compact.tmp");
++            boolean replaced = false;
++            try {
++                org.spigotmc.PillowConfig.copyFilePermissions(realPath, tmp);
++                ByteBuffer newHeader = ByteBuffer.allocate(8192);
++                IntBuffer newOffs = newHeader.asIntBuffer();
++                ByteBuffer copyBuf = ByteBuffer.allocate(65536);
++                int nextSector = 2;
++                try (FileChannel out = FileChannel.open(tmp, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
++                    for (int slot = 0; slot < 1024; ++slot) {
++                        newOffs.put(1024 + slot, slotTimestamps[slot]);
++                        int oldSec = slotSectors[slot];
++                        int count = slotCounts[slot];
++                        if (oldSec == 0) {
++                            continue;
++                        }
++                        int newSec = nextSector;
++                        nextSector += count;
++                        newOffs.put(slot, (newSec << 8) | Math.min(255, count));
++
++                        long srcPos = (long) oldSec * SECTOR_BYTES;
++                        long dstPos = (long) newSec * SECTOR_BYTES;
++                        long remaining = Math.min((long) count * SECTOR_BYTES, oldSize - srcPos);
++                        while (remaining > 0L) {
++                            int step = (int) Math.min(remaining, copyBuf.capacity());
++                            copyBuf.clear().limit(step);
++                            if (readFully(in, copyBuf, srcPos) != step) {
++                                throw new EOFException("Short read during region compaction of " + mcaPath);
++                            }
++                            copyBuf.flip();
++                            writeFully(out, copyBuf, dstPos);
++                            srcPos += step;
++                            dstPos += step;
++                            remaining -= step;
++                        }
++                    }
++                    newHeader.clear();
++                    writeFully(out, newHeader, 0L);
++                    if (out.size() < targetBytes) {
++                        ByteBuffer pad = PADDING_BUFFER.duplicate();
++                        ((java.nio.Buffer) pad).position(0);
++                        writeFully(out, pad, targetBytes - 1L);
++                    }
++                    out.force(true);
++                }
++                // Close source read channel BEFORE replacing mcaPath (required on Windows!)
++                in.close();
++                // Fail closed if the filesystem does not support atomic move (never risk losing the original .mca on interrupted non-atomic replace).
++                Files.move(tmp, realPath, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
++                replaced = true;
++                return new CompactFileResult(true, false, oldSize, targetBytes, liveChunks);
++            } finally {
++                if (!replaced) {
++                    try {
++                        Files.deleteIfExists(tmp);
++                    } catch (IOException ignored) {
++                    }
++                }
++            }
++        } catch (java.nio.file.NoSuchFileException missing) {
++            return new CompactFileResult(false, false, 0L, 0L, 0);
++        }
+     }
+ 
+     private class ChunkBuffer extends ByteArrayOutputStream {
+@@ -446,8 +1077,1235 @@ public class RegionFile implements AutoCloseable {
+         }
+     }
+ 
+-    private interface CommitOp {
++    private static boolean supportsFastCompression(RegionFileVersion version) {
++        return version == RegionFileVersion.VERSION_DEFLATE
++                || version == RegionFileVersion.VERSION_LZ4
++                || version == RegionFileVersion.VERSION_NONE;
++    }
+ 
+-        void run() throws IOException;
++    public static byte @Nullable [] tryCompressChunk(@Nullable CompoundTag tag) {
++        RegionFileVersion selected = RegionFileVersion.getSelected();
++        if (tag == null || !supportsFastCompression(selected)) {
++            return null;
++        }
++        WriteScratch scratch = acquireWriteScratch();
++        try {
++            return scratch.compressDeflate(tag, selected.getId());
++        } catch (IOException e) {
++            return null;
++        } finally {
++            scratch.release();
++        }
++    }
++
++    /**
++     * PillowMC: stream SerializableChunkData directly into NBT wire bytes and compress (DEFLATE / LZ4 / NONE) without allocating CompoundTag AST.
++     * Returns null when fallback to SerializableChunkData.write() is required (unsupported version, legacy/blending/unregistered data).
++     */
++    public static byte @Nullable [] tryCompressChunkDirect(@Nullable SerializableChunkData snapshot, boolean disposable) {
++        RegionFileVersion selected = RegionFileVersion.getSelected();
++        if (snapshot == null || !supportsFastCompression(selected)) {
++            return null;
++        }
++        WriteScratch scratch = acquireWriteScratch();
++        try {
++            return scratch.compressDeflateDirect(snapshot, disposable, selected.getId());
++        } finally {
++            scratch.release();
++        }
++    }
++
++    public boolean writePrecompressed(ChunkPos pos, byte[] precompressed) throws IOException {
++        if (!supportsFastCompression(this.version) || precompressed.length < CHUNK_HEADER_SIZE
++                || (precompressed[4] & 0xFF) != this.version.getId()) {
++            return false;
++        }
++        int payloadLen = precompressed.length - 4;
++        JvmProfiler.INSTANCE.onRegionFileWrite(this.info, pos, this.version, payloadLen);
++        this.write(pos, ByteBuffer.wrap(precompressed));
++        return true;
++    }
++
++    // PillowMC Wave 11D: zero-alloc fast NBT write for entity/POI region files (eliminates 1.0 GiB LZ4BlockOutputStream + ChunkBuffer allocs)
++    public boolean writeChunkNbtFast(ChunkPos pos, CompoundTag tag) throws IOException {
++        if (!supportsFastCompression(this.version)) {
++            return false;
++        }
++        this.checkSlot(getOffsetIndex(pos));
++        byte[] compressed;
++        WriteScratch scratch = acquireWriteScratch();
++        try {
++            compressed = scratch.compressDeflate(tag, this.version.getId());
++        } finally {
++            scratch.release();
++        }
++        int payloadLen = compressed.length - 4;
++        JvmProfiler.INSTANCE.onRegionFileWrite(this.info, pos, this.version, payloadLen);
++        this.write(pos, ByteBuffer.wrap(compressed));
++        return true;
++    }
++
++    /**
++     * PillowMC: batch write of internal-only precompressed chunks under a single writeLock and a single writeHeader().
++     * Accepts inline records (<256 sectors), stages all header updates until every payload has been writeFully()'d to disk,
++     * disk. If writeHeader() fails mid-write, restores and re-persists the original header before freeing new sectors,
++     * retaining newly allocated sectors if header restoration also fails so partially persisted offsets are never overwritten.
++     */
++    boolean writePrecompressedBatch(java.util.List<ChunkPos> positions, java.util.List<byte[]> payloads) throws IOException {
++        if (!supportsFastCompression(this.version)) {
++            return false;
++        }
++        int count = positions.size();
++        if (count == 0 || count != payloads.size()) {
++            return false;
++        }
++        int expectedId = this.version.getId();
++        for (int i = 0; i < count; ++i) {
++            byte[] p = payloads.get(i);
++            if (p == null || p.length < CHUNK_HEADER_SIZE || (p[4] & 0xFF) != expectedId) {
++                return false;
++            }
++        }
++        ChunkPos first = positions.get(0);
++        int rx = first.getRegionX();
++        int rz = first.getRegionZ();
++
++        this.rwLock.writeLock().lock();
++        int[] slots = new int[count];
++        int[] oldPacked = new int[count];
++        int[] oldTimestamps = new int[count];
++        int[] newSectors = new int[count];
++        int[] newCounts = new int[count];
++        int allocated = 0;
++        boolean headerStaged = false;
++        boolean committed = false;
++        try {
++            if (this.closed) {
++                throw CLOSED_SENTINEL;
++            }
++            // Validate batch invariants & exclude any external (.mcc) transitions before mutating anything
++            for (int idx = 0; idx < count; ++idx) {
++                ChunkPos pos = positions.get(idx);
++                byte[] pre = payloads.get(idx);
++                if (pos == null || pre == null || pos.getRegionX() != rx || pos.getRegionZ() != rz) {
++                    return false;
++                }
++                int sectorsNeeded = sizeToSectors(pre.length);
++                if (sectorsNeeded <= 0 || sectorsNeeded >= 256) {
++                    return false;
++                }
++                int slot = getOffsetIndex(pos);
++                for (int prev = 0; prev < idx; ++prev) {
++                    if (slots[prev] == slot) {
++                        return false;
++                    }
++                }
++                int curPacked = this.getOffset(pos);
++                slots[idx] = slot;
++                oldPacked[idx] = curPacked;
++                oldTimestamps[idx] = this.timestamps.get(slot);
++                newCounts[idx] = sectorsNeeded;
++            }
++
++            // Phase 1a: allocate sectors for all records BEFORE mutating header offsets
++            for (int idx = 0; idx < count; ++idx) {
++                byte[] pre = payloads.get(idx);
++                JvmProfiler.INSTANCE.onRegionFileWrite(this.info, positions.get(idx), this.version, pre.length - 4);
++                int sec = this.allocateSectors(newCounts[idx]);
++                newSectors[idx] = sec;
++                allocated = idx + 1;
++                if (sec > 0xffffff) throw new IOException("Region sector offset overflow");
++            }
++
++            // Phase 1b: coalesce contiguous allocated sector runs into a single writeFully() syscall per run.
++            // With sync-chunk-writes=true (DSYNC), this cuts N hardware fdatasync barriers down to ~1 per batch
++            // while preserving data-before-header write ordering (all data sectors are written before writeHeader() publishes offsets).
++            int maxCoalesceSectors = LOW_HEAP ? 64 : 128;
++            byte[] coalesceBuf = null;
++            int runIdx = 0;
++            while (runIdx < count) {
++                int runStartSec = newSectors[runIdx];
++                int runEndSec = runStartSec + newCounts[runIdx];
++                int runEndIdx = runIdx + 1;
++                while (runEndIdx < count
++                        && newSectors[runEndIdx] == runEndSec
++                        && (runEndSec + newCounts[runEndIdx] - runStartSec) <= maxCoalesceSectors) {
++                    runEndSec += newCounts[runEndIdx];
++                    runEndIdx++;
++                }
++                if (runEndIdx == runIdx + 1) {
++                    byte[] pre = payloads.get(runIdx);
++                    writeFully(this.file, ByteBuffer.wrap(pre), (long) runStartSec * 4096L);
++                } else {
++                    int totalSectors = runEndSec - runStartSec;
++                    int totalBytes = totalSectors * 4096;
++                    if (coalesceBuf == null) {
++                        coalesceBuf = COALESCE_WRITE_SCRATCH.get();
++                        if (coalesceBuf.length < totalBytes) {
++                            coalesceBuf = new byte[totalBytes];
++                        }
++                    }
++                    for (int j = runIdx; j < runEndIdx; ++j) {
++                        byte[] pre = payloads.get(j);
++                        int off = (newSectors[j] - runStartSec) * 4096;
++                        System.arraycopy(pre, 0, coalesceBuf, off, pre.length);
++                        int padLen = newCounts[j] * 4096 - pre.length;
++                        if (padLen > 0) {
++                            Arrays.fill(coalesceBuf, off + pre.length, off + pre.length + padLen, (byte) 0);
++                        }
++                    }
++                    writeFully(this.file, ByteBuffer.wrap(coalesceBuf, 0, totalBytes), (long) runStartSec * 4096L);
++                }
++                runIdx = runEndIdx;
++            }
++
++            // Phase 2: stage header entries and persist with a single writeFully header write
++            int timestamp = getTimestamp();
++            headerStaged = true;
++            for (int idx = 0; idx < count; ++idx) {
++                this.offsets.put(slots[idx], this.packSectorOffset(newSectors[idx], newCounts[idx]));
++                this.timestamps.put(slots[idx], timestamp);
++                this.rewrittenSinceSalvage.set(slots[idx]);
++            }
++            this.writeHeader();
++            committed = true;
++
++            // Phase 3a: complete ALL sector & extendedCounts bookkeeping before any post-commit external cleanup
++            boolean freedAny = false;
++            for (int idx = 0; idx < count; ++idx) {
++                int oldP = oldPacked[idx];
++                if (oldP != 0) {
++                    this.freePrevious(slots[idx], oldP);
++                    freedAny = true;
++                }
++            }
++            if (freedAny && this.sync) {
++                this.truncateTrailingSectorsLocked();
++            }
++            // Phase 3b: best-effort obsolete external (.mcc) cleanup after durable header publication
++            boolean forcedForExternalCleanup = false;
++            boolean forceFailed = false;
++            for (int idx = 0; idx < count; ++idx) {
++                if (this.mayBeExternalSlots.get(slots[idx])) {
++                    Path extPath = this.getExternalChunkPath(positions.get(idx));
++                    if (!Files.exists(extPath)) {
++                        this.mayBeExternalSlots.clear(slots[idx]);
++                    } else {
++                        if (!this.sync && !forcedForExternalCleanup) {
++                            if (forceFailed) {
++                                continue;
++                            }
++                            try {
++                                this.file.force(false);
++                                forcedForExternalCleanup = true;
++                            } catch (IOException error) {
++                                forceFailed = true;
++                                LOGGER.warn("Unable to sync region header before removing obsolete external chunk {}", extPath, error);
++                                continue;
++                            }
++                        }
++                        if (deleteObsolete(extPath)) {
++                            this.mayBeExternalSlots.clear(slots[idx]);
++                        }
++                    }
++                }
++            }
++            return true;
++        } finally {
++            if (!committed) {
++                boolean safeToFreeNew = !headerStaged;
++                if (headerStaged) {
++                    for (int idx = 0; idx < count; ++idx) {
++                        this.offsets.put(slots[idx], oldPacked[idx]);
++                        this.timestamps.put(slots[idx], oldTimestamps[idx]);
++                    }
++                    try {
++                        this.writeHeader();
++                        safeToFreeNew = true;
++                    } catch (IOException | RuntimeException restoreFailure) {
++                        this.headerRepairFailed = true;
++                        RegionFile.LOGGER.error("Failed to restore region header after batch write failure in {}; retaining {} newly allocated ranges", this.path, allocated, restoreFailure);
++                    }
++                }
++                if (safeToFreeNew) {
++                    for (int idx = 0; idx < allocated; ++idx) {
++                        this.usedSectors.free(newSectors[idx], newCounts[idx]);
++                    }
++                }
++            }
++            this.rwLock.writeLock().unlock();
++        }
++    }
++
++    private static final class WriteScratch {
++        private static final int STATE_IDLE = 0;
++        private static final int STATE_IN_USE = 1;
++        private static final int STATE_EVICT_PENDING = 2;
++        private static final int STATE_CLOSED = 3;
++        private final java.util.concurrent.atomic.AtomicInteger lifecycle = new java.util.concurrent.atomic.AtomicInteger(STATE_IDLE);
++        private final FastByteArrayDataOutput nbtOut = new FastByteArrayDataOutput(32768);
++        private final NbtIo.StringFallbackDataOutput fallbackOut = new NbtIo.StringFallbackDataOutput(this.nbtOut);
++        private static final int MAX_RETAINED_SCRATCH = LOW_HEAP ? (128 * 1024) : (256 * 1024);
++        private @Nullable ChunkDeflater nativeWriter;
++        private int nativeWriterLevel = Integer.MIN_VALUE;
++        private boolean nativeWriterAdaptive;
++        // PillowMC: lazy pure-Java FastDeflater (used by default when libdeflate is absent or declines >128 KiB records).
++        private net.minecraft.util.@Nullable FastDeflater fastWriter;
++        private int fastWriterLevel = Integer.MIN_VALUE;
++        private net.minecraft.util.@Nullable FastDeflater fastRetryWriter;
++        // PillowMC: allocate JDK Deflater lazily (avoids ~256 KB native zlib stream when libdeflate/FastDeflater is active).
++        private @Nullable Deflater deflater;
++        private int deflaterLevel = Integer.MIN_VALUE;
++        private byte[] outBuf = new byte[16384];
++
++        boolean acquire() {
++            return this.lifecycle.compareAndSet(STATE_IDLE, STATE_IN_USE);
++        }
++
++        void release() {
++            if (!this.lifecycle.compareAndSet(STATE_IN_USE, STATE_IDLE)) {
++                if (this.lifecycle.compareAndSet(STATE_EVICT_PENDING, STATE_CLOSED)) {
++                    this.closeNative();
++                }
++            }
++        }
++
++        void evict() {
++            while (true) {
++                int s = this.lifecycle.get();
++                if (s == STATE_CLOSED || s == STATE_EVICT_PENDING) return;
++                if (s == STATE_IDLE) {
++                    if (this.lifecycle.compareAndSet(STATE_IDLE, STATE_CLOSED)) {
++                        this.closeNative();
++                        return;
++                    }
++                } else if (s == STATE_IN_USE) {
++                    if (this.lifecycle.compareAndSet(STATE_IN_USE, STATE_EVICT_PENDING)) {
++                        return;
++                    }
++                }
++            }
++        }
++
++        private void closeNative() {
++            ChunkDeflater nw = this.nativeWriter;
++            if (nw != null) {
++                this.nativeWriter = null;
++                nw.close();
++            }
++            Deflater def = this.deflater;
++            if (def != null) {
++                this.deflater = null;
++                def.end();
++            }
++        }
++
++        byte[] compressDeflate(CompoundTag tag, int versionId) throws IOException {
++            this.nbtOut.reset();
++            try {
++                NbtIo.write(tag, (java.io.DataOutput) this.nbtOut);
++                return this.finishDeflate(versionId);
++            } finally {
++                this.nbtOut.trimIfOversized(MAX_RETAINED_SCRATCH, 32768);
++            }
++        }
++
++        byte @Nullable [] compressDeflateDirect(SerializableChunkData snapshot, boolean disposable, int versionId) {
++            this.nbtOut.reset();
++            try {
++                return FastChunkDeserializer.tryWriteAndCompressDirect(snapshot, disposable, this.nbtOut, this.fallbackOut, () -> this.finishDeflate(versionId));
++            } finally {
++                this.nbtOut.trimIfOversized(MAX_RETAINED_SCRATCH, 32768);
++            }
++        }
++
++        // PillowMC Wave 9A: stateless thread-safe LZ4 compressor/decompressor/XXHash32 eliminate LZ4BlockOutputStream + ByteArrayOutputStream + BufferedOutputStream garbage!
++        private static final int LZ4_BLOCK_SIZE = 65536;
++        private static final int LZ4_COMPRESSION_LEVEL = 6; // 16 - 10
++        private static final int LZ4_METHOD_RAW = 0x10;
++        private static final int LZ4_METHOD_LZ4 = 0x20;
++        private static final int LZ4_DEFAULT_SEED = 0x9747b28c;
++        private static final int LZ4_HEADER_LENGTH = 21;
++        private static final net.jpountz.lz4.LZ4Compressor LZ4_FAST_COMPRESSOR = net.jpountz.lz4.LZ4Factory.fastestInstance().fastCompressor();
++        private static final net.jpountz.lz4.LZ4FastDecompressor LZ4_FAST_DECOMPRESSOR = net.jpountz.lz4.LZ4Factory.fastestInstance().fastDecompressor();
++        private static final net.jpountz.xxhash.XXHash32 LZ4_XXHASH32 = net.jpountz.xxhash.XXHashFactory.fastestInstance().hash32();
++
++        private static void writeIntLE(byte[] buf, int off, int v) {
++            buf[off] = (byte) v;
++            buf[off + 1] = (byte) (v >>> 8);
++            buf[off + 2] = (byte) (v >>> 16);
++            buf[off + 3] = (byte) (v >>> 24);
++        }
++
++        private byte[] compressLz4Direct(byte[] rawBuf, int rawLen) {
++            int maxBlocks = (rawLen + LZ4_BLOCK_SIZE - 1) / LZ4_BLOCK_SIZE;
++            if (maxBlocks == 0) maxBlocks = 1;
++            int maxBlockCompressed = LZ4_FAST_COMPRESSOR.maxCompressedLength(Math.min(rawLen, LZ4_BLOCK_SIZE));
++            int needed = 5 + maxBlocks * (LZ4_HEADER_LENGTH + Math.max(LZ4_BLOCK_SIZE, maxBlockCompressed)) + LZ4_HEADER_LENGTH;
++            byte[] work;
++            if (needed <= MAX_RETAINED_SCRATCH) {
++                if (this.outBuf.length < needed) {
++                    this.outBuf = new byte[Math.min(MAX_RETAINED_SCRATCH, Math.max(needed, this.outBuf.length << 1))];
++                }
++                work = this.outBuf;
++            } else {
++                work = new byte[needed];
++            }
++            int dst = 5;
++            int src = 0;
++            while (src < rawLen) {
++                int blockLen = Math.min(LZ4_BLOCK_SIZE, rawLen - src);
++                int checksum = LZ4_XXHASH32.hash(rawBuf, src, blockLen, LZ4_DEFAULT_SEED) & 0x0FFFFFFF;
++                int compLen = LZ4_FAST_COMPRESSOR.compress(rawBuf, src, blockLen, work, dst + LZ4_HEADER_LENGTH, work.length - (dst + LZ4_HEADER_LENGTH));
++                int method;
++                if (compLen >= blockLen) {
++                    method = LZ4_METHOD_RAW;
++                    compLen = blockLen;
++                    System.arraycopy(rawBuf, src, work, dst + LZ4_HEADER_LENGTH, blockLen);
++                } else {
++                    method = LZ4_METHOD_LZ4;
++                }
++                work[dst] = 'L'; work[dst + 1] = 'Z'; work[dst + 2] = '4'; work[dst + 3] = 'B';
++                work[dst + 4] = 'l'; work[dst + 5] = 'o'; work[dst + 6] = 'c'; work[dst + 7] = 'k';
++                work[dst + 8] = (byte) (method | LZ4_COMPRESSION_LEVEL);
++                writeIntLE(work, dst + 9, compLen);
++                writeIntLE(work, dst + 13, blockLen);
++                writeIntLE(work, dst + 17, checksum);
++                dst += LZ4_HEADER_LENGTH + compLen;
++                src += blockLen;
++            }
++            // EOF trailer block (exact match to LZ4BlockOutputStream.finish())
++            work[dst] = 'L'; work[dst + 1] = 'Z'; work[dst + 2] = '4'; work[dst + 3] = 'B';
++            work[dst + 4] = 'l'; work[dst + 5] = 'o'; work[dst + 6] = 'c'; work[dst + 7] = 'k';
++            work[dst + 8] = (byte) (LZ4_METHOD_RAW | LZ4_COMPRESSION_LEVEL);
++            writeIntLE(work, dst + 9, 0);
++            writeIntLE(work, dst + 13, 0);
++            writeIntLE(work, dst + 17, 0);
++            dst += LZ4_HEADER_LENGTH;
++            return Arrays.copyOf(work, dst);
++        }
++
++        private byte[] finishDeflate(int versionId) throws IOException {
++            int rawLen = this.nbtOut.size();
++            byte[] rawBuf = this.nbtOut.backingArray();
++
++            byte[] result = null;
++            if (versionId == RegionFileVersion.VERSION_NONE.getId()) {
++                result = new byte[5 + rawLen];
++                System.arraycopy(rawBuf, 0, result, 5, rawLen);
++            } else if (versionId == RegionFileVersion.VERSION_LZ4.getId()) {
++                result = this.compressLz4Direct(rawBuf, rawLen);
++            } else {
++                int cfgLevel = org.spigotmc.PillowConfig.chunkDeflateLevel();
++                boolean cfgAdaptive = org.spigotmc.PillowConfig.adaptiveChunkDeflate();
++                ChunkDeflater nw = this.nativeWriter;
++                if (nw != null && (this.nativeWriterLevel != cfgLevel || this.nativeWriterAdaptive != cfgAdaptive)) {
++                    this.nativeWriter = null;
++                    nw.close();
++                    nw = null;
++                }
++                if (nw == null && net.minecraft.util.NativeDeflater.available()) {
++                    this.nativeWriterLevel = cfgLevel;
++                    this.nativeWriterAdaptive = cfgAdaptive;
++                    this.nativeWriter = nw = ChunkDeflater.create(cfgLevel);
++                }
++                result = nw == null ? null : nw.compress(rawBuf, rawLen);
++                if (result == null && net.minecraft.util.FastDeflater.isEnabled() && rawLen <= net.minecraft.util.FastDeflater.MAX_INPUT_SIZE) {
++                    net.minecraft.util.FastDeflater fw = this.fastWriter;
++                    if (fw == null || this.fastWriterLevel != cfgLevel) {
++                        this.fastWriterLevel = cfgLevel;
++                        this.fastWriter = fw = new net.minecraft.util.FastDeflater(cfgLevel);
++                    }
++                    int needed = Math.addExact(5, net.minecraft.util.FastDeflater.maxCompressedSize(rawLen));
++                    byte[] work;
++                    if (needed <= MAX_RETAINED_SCRATCH) {
++                        if (this.outBuf.length < needed) {
++                            this.outBuf = new byte[Math.min(MAX_RETAINED_SCRATCH, Math.max(needed, this.outBuf.length << 1))];
++                        }
++                        work = this.outBuf;
++                    } else {
++                        work = new byte[needed];
++                    }
++                    int written = fw.compressZlib(rawBuf, 0, rawLen, work, 5, work.length - 5);
++                    if (written > 0) {
++                        // Sector-aware adaptive DEFLATE for pure-Java FastDeflater: if a default-level chunk barely spills
++                        // over a 4 KiB Anvil sector boundary, retry at level 9 and adopt only when it saves a full sector.
++                        if (cfgAdaptive && cfgLevel == Deflater.DEFAULT_COMPRESSION && ChunkDeflater.shouldRetry(written)) {
++                            net.minecraft.util.FastDeflater retryFw = this.fastRetryWriter;
++                            if (retryFw == null) {
++                                this.fastRetryWriter = retryFw = new net.minecraft.util.FastDeflater(9);
++                            }
++                            byte[] retryBuf = new byte[5 + written];
++                            int retryWritten = retryFw.compressZlib(rawBuf, 0, rawLen, retryBuf, 5, written);
++                            if (retryWritten > 0 && sizeToSectors(5 + retryWritten) < sizeToSectors(5 + written)) {
++                                result = Arrays.copyOf(retryBuf, 5 + retryWritten);
++                            }
++                        }
++                        if (result == null) {
++                            result = Arrays.copyOf(work, 5 + written);
++                        }
++                    }
++                }
++                if (result == null) result = this.compressJdk(rawBuf, rawLen);
++            }
++            int headerLen = result.length - 4;
++            result[0] = (byte) (headerLen >>> 24);
++            result[1] = (byte) (headerLen >>> 16);
++            result[2] = (byte) (headerLen >>> 8);
++            result[3] = (byte) headerLen;
++            result[4] = (byte) versionId;
++            return result;
++        }
++
++        private byte[] compressJdk(byte[] rawBuf, int rawLen) throws IOException {
++            int cfgLevel = org.spigotmc.PillowConfig.chunkDeflateLevel();
++            Deflater def = this.deflater;
++            if (def == null || this.deflaterLevel != cfgLevel) {
++                if (def != null) {
++                    def.end();
++                }
++                this.deflaterLevel = cfgLevel;
++                this.deflater = def = new Deflater(cfgLevel);
++            }
++            try {
++                def.setInput(rawBuf, 0, rawLen);
++                def.finish();
++
++                byte[] buf = this.outBuf;
++                int total = 5;
++                while (!def.finished()) {
++                    if (total == buf.length) {
++                        buf = Arrays.copyOf(buf, buf.length << 1);
++                    }
++                    int n = def.deflate(buf, total, buf.length - total);
++                    if (n == 0 && !def.finished()) {
++                        throw new IOException("Incomplete chunk compression");
++                    }
++                    total += n;
++                }
++                if (buf.length <= MAX_RETAINED_SCRATCH) {
++                    this.outBuf = buf;
++                }
++                return Arrays.copyOf(buf, total);
++            } finally {
++                def.reset();
++            }
++        }
++    }
++
++    /**
++     * Unsynchronized, zero-allocation DataOutput over a growable byte[] with fast ASCII writeUTF and bulk big-endian array writes.
++     * Exact byte-for-byte parity with DataOutputStream(ByteArrayOutputStream).
++     */
++    static final class FastByteArrayDataOutput implements java.io.DataOutput {
++        private static final java.lang.invoke.VarHandle LONG_BE = java.lang.invoke.MethodHandles.byteArrayViewVarHandle(long[].class, java.nio.ByteOrder.BIG_ENDIAN);
++        private byte[] buf;
++        private int count;
++
++        FastByteArrayDataOutput(int initialCapacity) {
++            this.buf = new byte[initialCapacity];
++        }
++
++        void reset() {
++            this.count = 0;
++        }
++
++        void trimIfOversized(int maxRetained, int resetCapacity) {
++            this.count = 0;
++            if (this.buf.length > maxRetained) {
++                this.buf = new byte[resetCapacity];
++            }
++        }
++
++        int size() {
++            return this.count;
++        }
++
++        byte[] backingArray() {
++            return this.buf;
++        }
++
++        byte[] toByteArray() {
++            return Arrays.copyOf(this.buf, this.count);
++        }
++
++        void writeLongArrayPayload(long[] data) {
++            writeLongArrayPayload(data, data.length);
++        }
++
++        void writeLongArrayPayload(long[] data, int len) {
++            if (len > (Integer.MAX_VALUE - 12) >>> 3) {
++                throw new OutOfMemoryError("Long array payload too large: " + len);
++            }
++            int byteLen = len << 3;
++            ensure(4 + byteLen);
++            int p = this.count;
++            byte[] b = this.buf;
++            b[p] = (byte) (len >>> 24);
++            b[p + 1] = (byte) (len >>> 16);
++            b[p + 2] = (byte) (len >>> 8);
++            b[p + 3] = (byte) len;
++            p += 4;
++            for (int i = 0; i < len; ++i, p += 8) {
++                LONG_BE.set(b, p, data[i]);
++            }
++            this.count = p;
++        }
++
++        void writeByteArrayPayload(byte[] data) {
++            int len = data.length;
++            if (len > Integer.MAX_VALUE - 12) {
++                throw new OutOfMemoryError("Byte array payload too large: " + len);
++            }
++            ensure(4 + len);
++            int p = this.count;
++            byte[] b = this.buf;
++            b[p] = (byte) (len >>> 24);
++            b[p + 1] = (byte) (len >>> 16);
++            b[p + 2] = (byte) (len >>> 8);
++            b[p + 3] = (byte) len;
++            System.arraycopy(data, 0, b, p + 4, len);
++            this.count = p + 4 + len;
++        }
++
++        private void ensure(int extra) {
++            if (extra < 0) {
++                throw new OutOfMemoryError("Negative buffer expansion: " + extra);
++            }
++            long neededLong = (long) this.count + (long) extra;
++            if (neededLong > Integer.MAX_VALUE - 8) {
++                throw new OutOfMemoryError("Buffer size overflow: " + neededLong);
++            }
++            int needed = (int) neededLong;
++            if (needed > this.buf.length) {
++                int maxBuf = Integer.MAX_VALUE - 8;
++                int doubled = this.buf.length << 1;
++                int next = (doubled > 0 && doubled <= maxBuf && doubled >= needed) ? doubled : needed;
++                this.buf = Arrays.copyOf(this.buf, next);
++            }
++        }
++
++        @Override
++        public void write(int b) {
++            ensure(1);
++            this.buf[this.count++] = (byte) b;
++        }
++
++        @Override
++        public void write(byte[] b) {
++            write(b, 0, b.length);
++        }
++
++        @Override
++        public void write(byte[] b, int off, int len) {
++            ensure(len);
++            System.arraycopy(b, off, this.buf, this.count, len);
++            this.count += len;
++        }
++
++        @Override
++        public void writeBoolean(boolean v) {
++            ensure(1);
++            this.buf[this.count++] = (byte) (v ? 1 : 0);
++        }
++
++        @Override
++        public void writeByte(int v) {
++            ensure(1);
++            this.buf[this.count++] = (byte) v;
++        }
++
++        @Override
++        public void writeShort(int v) {
++            ensure(2);
++            int p = this.count;
++            byte[] b = this.buf;
++            b[p] = (byte) (v >>> 8);
++            b[p + 1] = (byte) v;
++            this.count = p + 2;
++        }
++
++        @Override
++        public void writeChar(int v) {
++            writeShort(v);
++        }
++
++        @Override
++        public void writeInt(int v) {
++            ensure(4);
++            int p = this.count;
++            byte[] b = this.buf;
++            b[p] = (byte) (v >>> 24);
++            b[p + 1] = (byte) (v >>> 16);
++            b[p + 2] = (byte) (v >>> 8);
++            b[p + 3] = (byte) v;
++            this.count = p + 4;
++        }
++
++        @Override
++        public void writeLong(long v) {
++            ensure(8);
++            int p = this.count;
++            byte[] b = this.buf;
++            b[p] = (byte) (v >>> 56);
++            b[p + 1] = (byte) (v >>> 48);
++            b[p + 2] = (byte) (v >>> 40);
++            b[p + 3] = (byte) (v >>> 32);
++            b[p + 4] = (byte) (v >>> 24);
++            b[p + 5] = (byte) (v >>> 16);
++            b[p + 6] = (byte) (v >>> 8);
++            b[p + 7] = (byte) v;
++            this.count = p + 8;
++        }
++
++        @Override
++        public void writeFloat(float v) {
++            writeInt(Float.floatToIntBits(v));
++        }
++
++        @Override
++        public void writeDouble(double v) {
++            writeLong(Double.doubleToLongBits(v));
++        }
++
++        @Override
++        public void writeBytes(String s) {
++            int len = s.length();
++            ensure(len);
++            int p = this.count;
++            byte[] b = this.buf;
++            for (int i = 0; i < len; ++i) {
++                b[p + i] = (byte) s.charAt(i);
++            }
++            this.count = p + len;
++        }
++
++        @Override
++        public void writeChars(String s) {
++            int len = s.length();
++            if (len > (Integer.MAX_VALUE - 8) >>> 1) {
++                throw new OutOfMemoryError("String too large for writeChars: " + len);
++            }
++            ensure(len << 1);
++            int p = this.count;
++            byte[] b = this.buf;
++            for (int i = 0; i < len; ++i) {
++                char c = s.charAt(i);
++                b[p++] = (byte) (c >>> 8);
++                b[p++] = (byte) c;
++            }
++            this.count = p;
++        }
++
++        @Override
++        public void writeUTF(String s) throws IOException {
++            int strlen = s.length();
++            ensure(2 + strlen);
++            int p = this.count + 2;
++            byte[] b = this.buf;
++            int i = 0;
++            // Fast path: 1-byte modified UTF-8 (0x0001..0x007F)
++            for (; i < strlen; ++i) {
++                char c = s.charAt(i);
++                if (c < 0x0001 || c > 0x007F) {
++                    break;
++                }
++                b[p++] = (byte) c;
++            }
++            if (i == strlen) {
++                if (strlen > 65535) {
++                    throw new java.io.UTFDataFormatException("encoded string too long: " + strlen + " bytes");
++                }
++                int start = this.count;
++                b[start] = (byte) (strlen >>> 8);
++                b[start + 1] = (byte) strlen;
++                this.count = p;
++                return;
++            }
++            // Slow path: modified UTF-8 for remaining characters
++            int utflen = i;
++            for (int j = i; j < strlen; ++j) {
++                char c = s.charAt(j);
++                if (c >= 0x0001 && c <= 0x007F) {
++                    utflen += 1;
++                } else if (c > 0x07FF) {
++                    utflen += 3;
++                } else {
++                    utflen += 2;
++                }
++            }
++            if (utflen > 65535) {
++                throw new java.io.UTFDataFormatException("encoded string too long: " + utflen + " bytes");
++            }
++            ensure(2 + utflen);
++            b = this.buf;
++            int start = this.count;
++            b[start] = (byte) (utflen >>> 8);
++            b[start + 1] = (byte) utflen;
++            p = start + 2 + i;
++            for (int j = i; j < strlen; ++j) {
++                char c = s.charAt(j);
++                if (c >= 0x0001 && c <= 0x007F) {
++                    b[p++] = (byte) c;
++                } else if (c > 0x07FF) {
++                    b[p++] = (byte) (0xE0 | ((c >> 12) & 0x0F));
++                    b[p++] = (byte) (0x80 | ((c >> 6) & 0x3F));
++                    b[p++] = (byte) (0x80 | (c & 0x3F));
++                } else {
++                    b[p++] = (byte) (0xC0 | ((c >> 6) & 0x1F));
++                    b[p++] = (byte) (0x80 | (c & 0x3F));
++                }
++            }
++            this.count = p;
++        }
++    }
++
++    private static final class ReadScratch {
++        private static final int STATE_IDLE = 0;
++        private static final int STATE_IN_USE = 1;
++        private static final int STATE_EVICT_PENDING = 2;
++        private static final int STATE_CLOSED = 3;
++        private final java.util.concurrent.atomic.AtomicInteger lifecycle = new java.util.concurrent.atomic.AtomicInteger(STATE_IDLE);
++        byte[] compressedBuf = new byte[32768];
++        byte[] inflatedBuf = new byte[131072];
++        // PillowMC: optional libdeflate native decompressor with lazy JDK Inflater fallback
++        private final ChunkDeflater.@Nullable ChunkInflater nativeReader = ChunkDeflater.ChunkInflater.create();
++        private @Nullable Inflater inflater;
++        final FastByteArrayDataInput dataInput = new FastByteArrayDataInput();
++
++        boolean acquire() {
++            return this.lifecycle.compareAndSet(STATE_IDLE, STATE_IN_USE);
++        }
++
++        void evict() {
++            while (true) {
++                int s = this.lifecycle.get();
++                if (s == STATE_CLOSED || s == STATE_EVICT_PENDING) return;
++                if (s == STATE_IDLE) {
++                    if (this.lifecycle.compareAndSet(STATE_IDLE, STATE_CLOSED)) {
++                        this.closeNative();
++                        return;
++                    }
++                } else if (s == STATE_IN_USE) {
++                    if (this.lifecycle.compareAndSet(STATE_IN_USE, STATE_EVICT_PENDING)) {
++                        return;
++                    }
++                }
++            }
++        }
++
++        private void closeNative() {
++            if (this.nativeReader != null) {
++                this.nativeReader.close();
++            }
++            Inflater inf = this.inflater;
++            if (inf != null) {
++                this.inflater = null;
++                inf.end();
++            }
++        }
++
++        private static final int LZ4_SCRATCH_LIMIT = LOW_HEAP ? (2 * 1024 * 1024) : (8 * 1024 * 1024);
++
++        boolean prepare(RecordData record) throws IOException {
++            if (record.version == 2) {
++                prepareDeflate(record.bytes, record.length);
++            } else if (record.version == 3) {
++                this.dataInput.reset(record.bytes, CHUNK_HEADER_SIZE, record.length);
++            } else if (record.version == 4) {
++                long totalOriginal = validateLz4BlockStream(record.bytes, CHUNK_HEADER_SIZE, record.length);
++                if (totalOriginal > LZ4_SCRATCH_LIMIT) {
++                    return false; // Stream oversized LZ4 chunks via openStream() without inflating giant buffers
++                }
++                prepareLz4(record.bytes, record.length, (int) totalOriginal);
++            } else {
++                return false;
++            }
++            return true;
++        }
++
++        void prepareDeflate(byte[] bytes, int length) throws IOException {
++            int size = this.inflate(bytes, CHUNK_HEADER_SIZE, length);
++            this.dataInput.reset(this.inflatedBuf, 0, size);
++        }
++
++        private static long validateLz4BlockStream(byte[] bytes, int off, int length) throws IOException {
++            int pos = off;
++            int end = off + length;
++            long totalOriginal = 0L;
++            while (pos < end) {
++                if (end - pos < 21) {
++                    throw new IOException("Truncated LZ4 block header");
++                }
++                if (bytes[pos] != 'L' || bytes[pos + 1] != 'Z' || bytes[pos + 2] != '4' || bytes[pos + 3] != 'B'
++                        || bytes[pos + 4] != 'l' || bytes[pos + 5] != 'o' || bytes[pos + 6] != 'c' || bytes[pos + 7] != 'k') {
++                    throw new IOException("Invalid LZ4 block magic");
++                }
++                int token = bytes[pos + 8] & 0xFF;
++                int method = token & 0xF0;
++                int levelShift = 10 + (token & 0x0F);
++                if ((method != 0x10 && method != 0x20) || levelShift > 25) {
++                    throw new IOException("Invalid LZ4 block token: " + token);
++                }
++                int compressedLen = (bytes[pos + 9] & 0xFF)
++                        | ((bytes[pos + 10] & 0xFF) << 8)
++                        | ((bytes[pos + 11] & 0xFF) << 16)
++                        | ((bytes[pos + 12] & 0xFF) << 24);
++                int originalLen = (bytes[pos + 13] & 0xFF)
++                        | ((bytes[pos + 14] & 0xFF) << 8)
++                        | ((bytes[pos + 15] & 0xFF) << 16)
++                        | ((bytes[pos + 16] & 0xFF) << 24);
++                int maxBlockLen = 1 << levelShift;
++                int remaining = end - (pos + 21);
++                if (compressedLen < 0 || originalLen < 0 || compressedLen > remaining || originalLen > maxBlockLen) {
++                    throw new IOException("Corrupt LZ4 block lengths: compressed=" + compressedLen
++                            + " original=" + originalLen + " remaining=" + remaining);
++                }
++                if (method == 0x10 && compressedLen != originalLen) {
++                    throw new IOException("Corrupt RAW LZ4 block lengths: " + compressedLen + " != " + originalLen);
++                }
++                totalOriginal += originalLen;
++                if (totalOriginal > MAX_CHUNK_BYTES) {
++                    throw new IOException("Chunk exceeds LZ4 inflate limit");
++                }
++                pos += 21 + compressedLen;
++                if (compressedLen == 0 && originalLen == 0) {
++                    return totalOriginal;
++                }
++            }
++            throw new IOException("Truncated LZ4 chunk stream (missing EOF block)");
++        }
++
++        void prepareLz4(byte[] bytes, int length, int expectedOriginal) throws IOException {
++            if (this.inflatedBuf.length < expectedOriginal) {
++                this.inflatedBuf = new byte[Math.min(LZ4_SCRATCH_LIMIT, Math.max(expectedOriginal, this.inflatedBuf.length << 1))];
++            }
++            // PillowMC Wave 9A: zero-allocation direct LZ4Block decoder (eliminates LZ4BlockInputStream 64 KiB + BufferedInputStream churn)
++            int pos = CHUNK_HEADER_SIZE;
++            final int end = CHUNK_HEADER_SIZE + length;
++            int total = 0;
++            while (pos < end) {
++                int token = bytes[pos + 8] & 0xFF;
++                int method = token & 0xF0;
++                int compressedLen = (bytes[pos + 9] & 0xFF)
++                        | ((bytes[pos + 10] & 0xFF) << 8)
++                        | ((bytes[pos + 11] & 0xFF) << 16)
++                        | ((bytes[pos + 12] & 0xFF) << 24);
++                int originalLen = (bytes[pos + 13] & 0xFF)
++                        | ((bytes[pos + 14] & 0xFF) << 8)
++                        | ((bytes[pos + 15] & 0xFF) << 16)
++                        | ((bytes[pos + 16] & 0xFF) << 24);
++                int expectedChecksum = (bytes[pos + 17] & 0xFF)
++                        | ((bytes[pos + 18] & 0xFF) << 8)
++                        | ((bytes[pos + 19] & 0xFF) << 16)
++                        | ((bytes[pos + 20] & 0xFF) << 24);
++                pos += 21;
++                if (compressedLen == 0 && originalLen == 0) {
++                    break;
++                }
++                if (total + originalLen > this.inflatedBuf.length) {
++                    throw new IOException("Chunk exceeds LZ4 scratch limit");
++                }
++                if (method == 0x10) {
++                    System.arraycopy(bytes, pos, this.inflatedBuf, total, originalLen);
++                } else {
++                    int readComp = WriteScratch.LZ4_FAST_DECOMPRESSOR.decompress(bytes, pos, this.inflatedBuf, total, originalLen);
++                    if (readComp != compressedLen) {
++                        throw new IOException("Corrupt LZ4 block compressed length: read=" + readComp + " expected=" + compressedLen);
++                    }
++                }
++                int actualChecksum = WriteScratch.LZ4_XXHASH32.hash(this.inflatedBuf, total, originalLen, WriteScratch.LZ4_DEFAULT_SEED) & 0x0FFFFFFF;
++                if (actualChecksum != expectedChecksum) {
++                    throw new IOException("LZ4 block checksum mismatch");
++                }
++                pos += compressedLen;
++                total += originalLen;
++            }
++            this.dataInput.reset(this.inflatedBuf, 0, total);
++        }
++
++        void release() {
++            if (this.compressedBuf.length > MAX_RETAINED_READ) this.compressedBuf = new byte[32768];
++            if (this.inflatedBuf.length > MAX_RETAINED_READ) this.inflatedBuf = new byte[131072];
++            this.dataInput.reset(this.compressedBuf, 0, 0);
++            if (!this.lifecycle.compareAndSet(STATE_IN_USE, STATE_IDLE)) {
++                if (this.lifecycle.compareAndSet(STATE_EVICT_PENDING, STATE_CLOSED)) {
++                    this.closeNative();
++                }
++            }
++        }
++
++        byte[] ensureCompressed(int size) {
++            if (this.compressedBuf.length < size) {
++                this.compressedBuf = new byte[Math.max(size, this.compressedBuf.length << 1)];
++            }
++            return this.compressedBuf;
++        }
++
++        int inflate(byte[] src, int off, int len) throws IOException {
++            if (this.nativeReader != null) {
++                int nativeLen = this.nativeReader.decompress(src, off, len);
++                if (nativeLen > MAX_CHUNK_BYTES) throw new IOException("Chunk exceeds inflate limit");
++                if (nativeLen >= 0) {
++                    if (this.inflatedBuf.length < nativeLen) {
++                        this.inflatedBuf = new byte[Math.max(nativeLen, this.inflatedBuf.length << 1)];
++                    }
++                    this.nativeReader.copyOut(this.inflatedBuf, nativeLen);
++                    return nativeLen;
++                }
++            }
++            Inflater inf = this.inflater;
++            if (inf == null) {
++                this.inflater = inf = new Inflater();
++            } else {
++                inf.reset();
++            }
++            inf.setInput(src, off, len);
++            int total = 0;
++            try {
++                while (!inf.finished()) {
++                    if (total == this.inflatedBuf.length) {
++                        if (total >= MAX_CHUNK_BYTES) throw new IOException("Chunk exceeds inflate limit");
++                        this.inflatedBuf = Arrays.copyOf(this.inflatedBuf, Math.min(MAX_CHUNK_BYTES, total << 1));
++                    }
++                    int n = inf.inflate(this.inflatedBuf, total, this.inflatedBuf.length - total);
++                    if (n == 0 && !inf.finished()) throw new IOException("Incomplete zlib chunk stream");
++                    total += n;
++                }
++            } catch (DataFormatException e) {
++                throw new IOException("Invalid zlib chunk stream", e);
++            } finally {
++                inf.reset();
++            }
++            return total;
++        }
++    }
++
++    /**
++     * Zero-allocation DataInput over a byte[] slice with fast ASCII readUTF, direct-mapped string intern cache, and bulk big-endian array reads.
++     */
++    static final class FastByteArrayDataInput implements DataInput {
++        private static final java.lang.invoke.VarHandle LONG_BE = java.lang.invoke.MethodHandles.byteArrayViewVarHandle(long[].class, java.nio.ByteOrder.BIG_ENDIAN);
++        private static final int STRING_CACHE_MASK = 2047;
++        private final String[] stringCache = new String[STRING_CACHE_MASK + 1];
++        private byte[] buf;
++        private int pos;
++        private int limit;
++
++        void reset(byte[] buf, int off, int len) {
++            this.buf = buf;
++            this.pos = off;
++            this.limit = off + len;
++        }
++
++        int remaining() {
++            return this.limit - this.pos;
++        }
++
++        boolean skipExact(int n) {
++            if (n < 0 || n > this.limit - this.pos) {
++                return false;
++            }
++            this.pos += n;
++            return true;
++        }
++
++        long[] readLongArrayPayload(int len) throws EOFException {
++            if (len < 0 || len > ((this.limit - this.pos) >>> 3)) {
++                throw new EOFException();
++            }
++            long[] out = new long[len];
++            byte[] b = this.buf;
++            int p = this.pos;
++            for (int i = 0; i < len; ++i, p += 8) {
++                out[i] = (long) LONG_BE.get(b, p);
++            }
++            this.pos = p;
++            return out;
++        }
++
++        byte[] readByteArrayPayload(int len) throws EOFException {
++            if (len < 0 || len > this.limit - this.pos) {
++                throw new EOFException();
++            }
++            byte[] out = new byte[len];
++            System.arraycopy(this.buf, this.pos, out, 0, len);
++            this.pos += len;
++            return out;
++        }
++
++        boolean tryConsumeAllFF(int len) throws EOFException {
++            if (len < 0 || len > this.limit - this.pos) {
++                throw new EOFException();
++            }
++            byte[] b = this.buf;
++            int p = this.pos;
++            int end = p + len;
++            for (int i = p; i < end; ++i) {
++                if (b[i] != (byte) 0xFF) {
++                    return false;
++                }
++            }
++            this.pos = end;
++            return true;
++        }
++
++        private void ensureAvailable(int n) throws EOFException {
++            if (n < 0 || n > this.limit - this.pos) {
++                throw new EOFException();
++            }
++        }
++
++        @Override
++        public void readFully(byte[] b) throws IOException {
++            readFully(b, 0, b.length);
++        }
++
++        @Override
++        public void readFully(byte[] b, int off, int len) throws IOException {
++            ensureAvailable(len);
++            System.arraycopy(this.buf, this.pos, b, off, len);
++            this.pos += len;
++        }
++
++        @Override
++        public int skipBytes(int n) {
++            int avail = this.limit - this.pos;
++            int skip = Math.min(Math.max(n, 0), avail);
++            this.pos += skip;
++            return skip;
++        }
++
++        @Override
++        public boolean readBoolean() throws IOException {
++            return readByte() != 0;
++        }
++
++        @Override
++        public byte readByte() throws IOException {
++            ensureAvailable(1);
++            return this.buf[this.pos++];
++        }
++
++        @Override
++        public int readUnsignedByte() throws IOException {
++            ensureAvailable(1);
++            return this.buf[this.pos++] & 0xFF;
++        }
++
++        @Override
++        public short readShort() throws IOException {
++            ensureAvailable(2);
++            int p = this.pos;
++            this.pos = p + 2;
++            byte[] b = this.buf;
++            return (short) (((b[p] & 0xFF) << 8) | (b[p + 1] & 0xFF));
++        }
++
++        @Override
++        public int readUnsignedShort() throws IOException {
++            ensureAvailable(2);
++            int p = this.pos;
++            this.pos = p + 2;
++            byte[] b = this.buf;
++            return ((b[p] & 0xFF) << 8) | (b[p + 1] & 0xFF);
++        }
++
++        @Override
++        public char readChar() throws IOException {
++            return (char) readUnsignedShort();
++        }
++
++        @Override
++        public int readInt() throws IOException {
++            ensureAvailable(4);
++            int p = this.pos;
++            this.pos = p + 4;
++            byte[] b = this.buf;
++            return ((b[p] & 0xFF) << 24)
++                    | ((b[p + 1] & 0xFF) << 16)
++                    | ((b[p + 2] & 0xFF) << 8)
++                    | (b[p + 3] & 0xFF);
++        }
++
++        @Override
++        public long readLong() throws IOException {
++            ensureAvailable(8);
++            int p = this.pos;
++            this.pos = p + 8;
++            byte[] b = this.buf;
++            return (((long) b[p] & 0xFFL) << 56)
++                    | (((long) b[p + 1] & 0xFFL) << 48)
++                    | (((long) b[p + 2] & 0xFFL) << 40)
++                    | (((long) b[p + 3] & 0xFFL) << 32)
++                    | (((long) b[p + 4] & 0xFFL) << 24)
++                    | (((long) b[p + 5] & 0xFFL) << 16)
++                    | (((long) b[p + 6] & 0xFFL) << 8)
++                    | ((long) b[p + 7] & 0xFFL);
++        }
++
++        @Override
++        public float readFloat() throws IOException {
++            return Float.intBitsToFloat(readInt());
++        }
++
++        @Override
++        public double readDouble() throws IOException {
++            return Double.longBitsToDouble(readLong());
++        }
++
++        @Override
++        public String readLine() {
++            throw new UnsupportedOperationException();
++        }
++
++        @Override
++        public String readUTF() throws IOException {
++            int utflen = readUnsignedShort();
++            if (utflen == 0) {
++                return "";
++            }
++            ensureAvailable(utflen);
++            byte[] b = this.buf;
++            int start = this.pos;
++            int end = start + utflen;
++            // Fast path: pure 7-bit ASCII (99.9% of NBT keys & Minecraft identifiers) with thread-local direct-mapped string cache
++            int hash = 0;
++            boolean ascii = true;
++            for (int i = start; i < end; i++) {
++                byte v = b[i];
++                if (v < 0) {
++                    ascii = false;
++                    break;
++                }
++                hash = 31 * hash + v;
++            }
++            if (ascii) {
++                this.pos = end;
++                if (utflen <= 48) {
++                    int slot = (hash ^ (hash >>> 16)) & STRING_CACHE_MASK;
++                    String cached = this.stringCache[slot];
++                    if (cached != null && cached.length() == utflen) {
++                        boolean match = true;
++                        for (int i = 0; i < utflen; i++) {
++                            if (cached.charAt(i) != b[start + i]) {
++                                match = false;
++                                break;
++                            }
++                        }
++                        if (match) {
++                            return cached;
++                        }
++                    }
++                    String created = new String(b, start, utflen, StandardCharsets.ISO_8859_1);
++                    this.stringCache[slot] = created;
++                    return created;
++                }
++                return new String(b, start, utflen, StandardCharsets.ISO_8859_1);
++            }
++            // Fallback to modified UTF-8 via DataInputStream.readUTF
++            this.pos = start - 2;
++            return DataInputStream.readUTF(this);
++        }
+     }
+ }

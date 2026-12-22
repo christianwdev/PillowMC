@@ -28,10 +28,12 @@ public final class FlatBlockStateIndex {
     private static final short[] faceOcclusionMask = new short[TABLE_SIZE];
     // !isAir && !isRandomlyTicking && getFluidState().isEmpty()
     private static final boolean[] plainSolid = new boolean[TABLE_SIZE];
+    private static final byte[] plainSolidBytes = new byte[TABLE_SIZE];
+    private static final java.lang.foreign.MemorySegment plainSolidBytesSeg = java.lang.foreign.MemorySegment.ofArray(plainSolidBytes);
     private static final boolean[] air = new boolean[TABLE_SIZE];
     private static final byte[] airBytes = new byte[TABLE_SIZE];
-    // PillowMC: dense 0..127 slot IDs for the first 128 registered block states (enables exact O(1) 128-bit membership bitsets in FlatPalette)
-    private static final byte[] hotSlot = new byte[TABLE_SIZE];
+    // PillowMC Wave 14C: dense 0..255 slot IDs for the first 256 registered block states (enables exact O(1) 256-bit membership bitsets in FlatPalette)
+    private static final short[] hotSlot = new short[TABLE_SIZE];
     private static int hotSlotCount = 0;
     private static final int[] registeredIds = new int[TABLE_SIZE];
     private static volatile int registeredCount = 0;
@@ -40,7 +42,7 @@ public final class FlatBlockStateIndex {
     private static final java.util.concurrent.atomic.AtomicInteger TAG_EPOCH = new java.util.concurrent.atomic.AtomicInteger(1);
 
     static {
-        java.util.Arrays.fill(hotSlot, (byte) -1);
+        java.util.Arrays.fill(hotSlot, (short) -1);
         air[0] = true;
         airBytes[0] = 1;
     }
@@ -95,6 +97,14 @@ public final class FlatBlockStateIndex {
         return plainSolid;
     }
 
+    public static byte[] plainSolidByteTable() {
+        return plainSolidBytes;
+    }
+
+    public static java.lang.foreign.MemorySegment plainSolidBytesSegment() {
+        return plainSolidBytesSeg;
+    }
+
     public static boolean[] airTable() {
         return air;
     }
@@ -103,7 +113,7 @@ public final class FlatBlockStateIndex {
         return airBytes;
     }
 
-    public static byte[] hotSlotTable() {
+    public static short[] hotSlotTable() {
         return hotSlot;
     }
 
@@ -152,9 +162,11 @@ public final class FlatBlockStateIndex {
         boolean isAir = state.isAir();
         air[id] = isAir;
         airBytes[id] = isAir ? (byte) 1 : (byte) 0;
-        plainSolid[id] = !isAir && !state.isRandomlyTicking() && state.getFluidState().isEmpty();
-        if (hotSlot[id] < 0 && hotSlotCount < 128) {
-            hotSlot[id] = (byte) (hotSlotCount++);
+        boolean ps = !isAir && !state.isRandomlyTicking() && state.getFluidState().isEmpty();
+        plainSolid[id] = ps;
+        plainSolidBytes[id] = ps ? (byte) 1 : (byte) 0;
+        if (hotSlot[id] < 0 && hotSlotCount < 256) {
+            hotSlot[id] = (short) (hotSlotCount++);
         }
         state.pillowStateId = id;
         if (id > maxRegisteredId) {

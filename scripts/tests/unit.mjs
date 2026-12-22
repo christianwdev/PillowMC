@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { delimiter, join } from 'node:path';
-import { at, bin, classes, classpath, nativeArgs, read, requireLine, run, testPath, vector } from './harness.mjs';
+import { at, bin, classes, classpath, nativeArgs, read, requireLine, run, SALVAGE_ERRORS, testPath, vector } from './harness.mjs';
+
+// The audit also makes a backup fail.
+const auditErrors = new RegExp(SALVAGE_ERRORS.source + /|ERROR\]: Failed to read entities of chunk \[0, 0\]\. The stored record is kept/.source);
 
 const tests = {
   ChunkIoWorldgenAudit: /CHUNK_IO_WORLDGEN_AUDIT_OK/,
@@ -38,7 +41,8 @@ export function verifier(name) {
 
 export async function verify(cwd, name, pattern, args=[], flags=[], cp=testPath) {
   const output = await run(cwd, bin('java'), ['-Xmx768M', '-XX:ActiveProcessorCount=4', ...flags,
-    '-cp', cp, verifier(name), ...args.map(String)], {log:name+'.log'});
+    '-cp', cp, verifier(name), ...args.map(String)], {log:name+'.log',
+      allowErrorPattern:name === 'ChunkIoWorldgenAudit' ? auditErrors : undefined});
   requireLine(output, pattern);
   return output;
 }

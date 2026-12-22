@@ -839,6 +839,35 @@ public final class ParallelChunkLighter {
         }
     }
 
+    private static final int LIGHT_SLICE_POOL_MAX = WorkState.LOW_HEAP ? 0 : 4096;
+    private static final java.util.concurrent.ConcurrentLinkedQueue<byte[]> LIGHT_SLICE_POOL = new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private static final java.util.concurrent.atomic.AtomicInteger LIGHT_SLICE_POOL_SIZE = new java.util.concurrent.atomic.AtomicInteger();
+
+    static byte[] borrowLightSlice() {
+        if (LIGHT_SLICE_POOL_MAX > 0) {
+            byte[] b = LIGHT_SLICE_POOL.poll();
+            if (b != null) {
+                LIGHT_SLICE_POOL_SIZE.decrementAndGet();
+                return b;
+            }
+        }
+        return new byte[2048];
+    }
+
+    public static void recycleLightSlice(@Nullable DataLayer layer) {
+        if (LIGHT_SLICE_POOL_MAX <= 0 || layer == null) {
+            return;
+        }
+        byte[] b = layer.rawExpandedDataOrNull();
+        if (b != null && LIGHT_SLICE_POOL_SIZE.get() < LIGHT_SLICE_POOL_MAX) {
+            if (LIGHT_SLICE_POOL_SIZE.incrementAndGet() <= LIGHT_SLICE_POOL_MAX) {
+                LIGHT_SLICE_POOL.offer(b);
+            } else {
+                LIGHT_SLICE_POOL_SIZE.decrementAndGet();
+            }
+        }
+    }
+
     private static int extractSelfSourceLayers(
             WorkState ws, int cx, int cz, int minLightSec, int lightSecCount, boolean includeCenterFull15) {
         int count = 0;
@@ -884,9 +913,9 @@ public final class ParallelChunkLighter {
             int b7 = src[i + 7] & 15;
             diff |= (b0 ^ first) | (b1 ^ first) | (b2 ^ first) | (b3 ^ first) | (b4 ^ first) | (b5 ^ first) | (b6 ^ first) | (b7 ^ first);
             if (diff != 0) {
-                // Pack remaining directly into a fresh 2048-byte array (swapSectionMap compacts once on publish;
+                // Pack remaining directly into a pooled 2048-byte array (swapSectionMap compacts once on publish;
                 // skipping redundant intermediate DataLayer.fromStorageCopy avoids 9x indexRows churn during merge).
-                byte[] out = new byte[2048];
+                byte[] out = borrowLightSlice();
                 if (i > 0) {
                     byte fill = (byte) (first | (first << 4));
                     Arrays.fill(out, 0, i >>> 1, fill);

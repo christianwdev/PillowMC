@@ -1,0 +1,521 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/placement/FeaturePlacer.java b/src/main/java/net/minecraft/world/level/levelgen/placement/FeaturePlacer.java
+index 522348c..062a568 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/placement/FeaturePlacer.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/placement/FeaturePlacer.java
+@@ -4,7 +4,6 @@ import it.unimi.dsi.fastutil.ints.IntArrayList;
+ import it.unimi.dsi.fastutil.ints.IntList;
+ import java.util.ArrayList;
+ import java.util.List;
+-import java.util.Objects;
+ import java.util.Optional;
+ import net.minecraft.SharedConstants;
+ import net.minecraft.core.BlockPos;
+@@ -16,69 +15,471 @@ import net.minecraft.world.level.levelgen.feature.FeatureCountTracker;
+ 
+ public class FeaturePlacer {
+ 
+-    private final WorldGenLevel level;
+-    private final ChunkGenerator generator;
+-    private final List<BlockPos> positions = new ArrayList();
+-    private final IntList modifierIndices = new IntArrayList();
++    private WorldGenLevel level;
++    private ChunkGenerator generator;
++    // PillowMC Wave 10E: primitive int[] stack eliminates fastutil IntList virtual calls in FeaturePlacer.placeModified
++    private int[] stackX = new int[16];
++    private int[] stackY = new int[16];
++    private int[] stackZ = new int[16];
++    private int[] modifierIndices = new int[16];
++    private int[] repeatCounts = new int[16];
++    private int stackSize;
+     private final List<BlockPos> modifiedPositions = new ArrayList();
++    private final java.util.function.Consumer<BlockPos> modifiedAdder = this.modifiedPositions::add;
++    private final BlockPos.MutableBlockPos scratchPos = new BlockPos.MutableBlockPos();
++    private final BlockPos.MutableBlockPos featureOriginPos = new BlockPos.MutableBlockPos();
++
++    private void pushStack(int x, int y, int z, int modIdx, int repeat) {
++        int s = this.stackSize;
++        if (s == this.stackX.length) {
++            int n = s << 1;
++            this.stackX = java.util.Arrays.copyOf(this.stackX, n);
++            this.stackY = java.util.Arrays.copyOf(this.stackY, n);
++            this.stackZ = java.util.Arrays.copyOf(this.stackZ, n);
++            this.modifierIndices = java.util.Arrays.copyOf(this.modifierIndices, n);
++            this.repeatCounts = java.util.Arrays.copyOf(this.repeatCounts, n);
++        }
++        this.stackX[s] = x;
++        this.stackY[s] = y;
++        this.stackZ[s] = z;
++        this.modifierIndices[s] = modIdx;
++        this.repeatCounts[s] = repeat;
++        this.stackSize = s + 1;
++    }
++
++    private static boolean canUseMutableOrigin(Feature feature) {
++        Class<?> c = feature.getClass();
++        if (c == net.minecraft.world.level.levelgen.feature.OreFeature.class
++                || c == net.minecraft.world.level.levelgen.feature.SpringFeature.class
++                || c == net.minecraft.world.level.levelgen.feature.ScatteredOreFeature.class
++                || c == net.minecraft.world.level.levelgen.feature.DiskFeature.class
++                || c == net.minecraft.world.level.levelgen.feature.RandomSelectorFeature.class
++                || c == net.minecraft.world.level.levelgen.feature.SimpleRandomSelectorFeature.class
++                || c == net.minecraft.world.level.levelgen.feature.RandomBooleanSelectorFeature.class
++                || c == net.minecraft.world.level.levelgen.feature.WeightedRandomSelectorFeature.class
++                || c == net.minecraft.world.level.levelgen.feature.MultifaceGrowthFeature.class
++                || c == net.minecraft.world.level.levelgen.feature.NoOpFeature.class) {
++            return true;
++        }
++        return c == net.minecraft.world.level.levelgen.feature.SimpleBlockFeature.class
++                && !((net.minecraft.world.level.levelgen.feature.SimpleBlockFeature) feature).scheduleTick();
++    }
++
++    private static final class PoolFrame {
++        final FeaturePlacer[] stack = new FeaturePlacer[4];
++        int depth;
++    }
++
++    private static final net.minecraft.util.IdleScratch<PoolFrame> POOL =
++            new net.minecraft.util.IdleScratch<>(PoolFrame::new);
+ 
+     public FeaturePlacer(WorldGenLevel level, ChunkGenerator generator) {
+         this.level = level;
+         this.generator = generator;
+     }
+ 
++    public static boolean placePooled(WorldGenLevel level, ChunkGenerator generator, PlacedFeature placedFeature, RandomSource random, BlockPos origin) {
++        PoolFrame frame = POOL.get();
++        int idx = frame.depth;
++        if (idx < frame.stack.length) {
++            FeaturePlacer placer = frame.stack[idx];
++            if (placer == null) {
++                placer = new FeaturePlacer(level, generator);
++                frame.stack[idx] = placer;
++            } else {
++                placer.level = level;
++                placer.generator = generator;
++            }
++            frame.depth = idx + 1;
++            try {
++                return placer.place(placedFeature, random, origin);
++            } finally {
++                placer.level = null;
++                placer.generator = null;
++                frame.depth = idx;
++            }
++        }
++        return new FeaturePlacer(level, generator).place(placedFeature, random, origin);
++    }
++
+     public boolean place(PlacedFeature placedFeature, RandomSource random, BlockPos origin) {
+-        return this.place(placedFeature, random, origin, false);
++        return this.place(placedFeature, random, origin, false, false, 0, 0);
+     }
+ 
+     public boolean placeWithBiomeCheck(PlacedFeature placedFeature, RandomSource random, BlockPos origin) {
+-        return this.place(placedFeature, random, origin, true);
++        return this.place(placedFeature, random, origin, true, false, 0, 0);
+     }
+ 
+-    private boolean place(PlacedFeature placedFeature, RandomSource random, BlockPos origin, boolean biomeCheck) {
+-        Optional<PlacedFeature> optional = biomeCheck ? Optional.of(placedFeature) : Optional.empty();
+-        PlacementContext placementcontext = new PlacementContext(this.level, this.generator, optional);
+-        Feature feature = (Feature) placedFeature.feature().value();
++    public boolean placeWithBiomeCheck(PlacedFeature placedFeature, RandomSource random, BlockPos origin, boolean allCenterBiomesHaveFeature, int chunkX, int chunkZ) {
++        return this.place(placedFeature, random, origin, true, allCenterBiomesHaveFeature, chunkX, chunkZ);
++    }
++
++    private boolean place(PlacedFeature placedFeature, RandomSource random, BlockPos origin, boolean biomeCheck, boolean allCenterBiomesHaveFeature, int chunkX, int chunkZ) {
++        Optional<PlacedFeature> topFeature = biomeCheck ? Optional.of(placedFeature) : Optional.empty();
++        PlacementContext context = new PlacementContext(this.level, this.generator, topFeature, biomeCheck && allCenterBiomesHaveFeature, chunkX, chunkZ);
++        Feature feature = placedFeature.feature().value();
+         List<PlacementModifier> list = placedFeature.placement();
+ 
+         if (list.isEmpty()) {
+             if (SharedConstants.DEBUG_FEATURE_COUNT) {
+-                FeatureCountTracker.featurePlaced(this.level.getLevel(), feature, optional);
++                FeatureCountTracker.featurePlaced(this.level.getLevel(), feature, topFeature);
+             }
+ 
+-            return feature.place(this.level, this.generator, random, origin);
+-        } else {
+-            boolean flag1 = false;
+-
+-            this.positions.add(origin);
+-            this.modifierIndices.add(0);
+-
+-            for (; !this.positions.isEmpty(); this.modifiedPositions.clear()) {
+-                BlockPos blockpos1 = (BlockPos) this.positions.removeLast();
+-                int i = this.modifierIndices.removeInt(this.modifierIndices.size() - 1);
+-                PlacementModifier placementmodifier = (PlacementModifier) list.get(i);
+-                List list1 = this.modifiedPositions;
++            BlockPos placePos = (origin instanceof BlockPos.MutableBlockPos && !canUseMutableOrigin(feature))
++                    ? origin.immutable() : origin;
++            return feature.place(this.level, this.generator, random, placePos);
++        }
+ 
+-                Objects.requireNonNull(this.modifiedPositions);
+-                placementmodifier.modify(placementcontext, random, blockpos1, list1::add);
+-                int j = i + 1;
++        try {
++            return this.placeModified(list, random, origin, context, feature, topFeature);
++        } finally {
++            this.stackSize = 0;
++            this.modifiedPositions.clear();
++        }
++    }
+ 
+-                if (j < list.size()) {
+-                    for (int k = this.modifiedPositions.size() - 1; k >= 0; --k) {
+-                        this.positions.add((BlockPos) this.modifiedPositions.get(k));
+-                        this.modifierIndices.add(j);
+-                    }
+-                } else {
+-                    for (BlockPos blockpos2 : this.modifiedPositions) {
+-                        flag1 |= feature.place(this.level, this.generator, random, blockpos2);
+-                        if (SharedConstants.DEBUG_FEATURE_COUNT) {
+-                            FeatureCountTracker.featurePlaced(this.level.getLevel(), feature, optional);
++    private boolean placeModified(List<PlacementModifier> list, RandomSource random, BlockPos origin,
++                                  PlacementContext context, Feature feature, Optional<PlacedFeature> topFeature) {
++        final int modCount = list.size();
++        final boolean mutableOrigin = canUseMutableOrigin(feature);
++        boolean placed = false;
++        int curX = origin.getX();
++        int curY = origin.getY();
++        int curZ = origin.getZ();
++        int next = 0;
++        final BlockPos.MutableBlockPos scratch = this.scratchPos;
++        while (true) {
++            PlacementModifier modifier = list.get(next++);
++            while (modifier.getClass() == RandomlySelectedPlacement.class) {
++                List<PlacementModifier> choices = ((RandomlySelectedPlacement) modifier).placements();
++                modifier = choices.get(random.nextInt(choices.size()));
++            }
++            // PillowMC: primitive-coordinate modifier pipeline eliminates intermediate BlockPos allocations until feature.place()
++            if (modifier == InSquarePlacement.spread()) {
++                curX += random.nextInt(16);
++                curZ += random.nextInt(16);
++                if (next < modCount) {
++                    PlacementModifier peek = list.get(next);
++                    if (peek instanceof HeightRangePlacement height) {
++                        curY = height.height().sample(random, context);
++                        ++next;
++                        if (next < modCount && list.get(next) == BiomeFilter.biome()) {
++                            ++next;
++                            if (!BiomeFilter.biome().shouldPlace(context, random, scratch.set(curX, curY, curZ))) {
++                                int s = this.stackSize;
++                                if (s == 0) return placed;
++                                int top = s - 1;
++                                curX = this.stackX[top];
++                                curY = this.stackY[top];
++                                curZ = this.stackZ[top];
++                                next = this.modifierIndices[top];
++                                int rem = this.repeatCounts[top];
++                                if (rem > 1) this.repeatCounts[top] = rem - 1;
++                                else this.stackSize = top;
++                                continue;
++                            }
++                        }
++                    } else if (peek instanceof HeightmapPlacement hm) {
++                        curY = context.getHeight(hm.heightmap(), curX, curZ);
++                        ++next;
++                        if (curY <= context.getMinY()) {
++                            int s = this.stackSize;
++                            if (s == 0) return placed;
++                            int top = s - 1;
++                            curX = this.stackX[top];
++                            curY = this.stackY[top];
++                            curZ = this.stackZ[top];
++                            next = this.modifierIndices[top];
++                            int rem = this.repeatCounts[top];
++                            if (rem > 1) this.repeatCounts[top] = rem - 1;
++                            else this.stackSize = top;
++                            continue;
+                         }
+                     }
+                 }
++                if (next < modCount) continue;
++                BlockPos placePos = mutableOrigin ? this.featureOriginPos.set(curX, curY, curZ) : new BlockPos(curX, curY, curZ);
++                placed |= feature.place(this.level, this.generator, random, placePos);
++                if (SharedConstants.DEBUG_FEATURE_COUNT) {
++                    FeatureCountTracker.featurePlaced(this.level.getLevel(), feature, topFeature);
++                }
++                int s = this.stackSize;
++                if (s == 0) return placed;
++                int top = s - 1;
++                curX = this.stackX[top];
++                curY = this.stackY[top];
++                curZ = this.stackZ[top];
++                next = this.modifierIndices[top];
++                int rem = this.repeatCounts[top];
++                if (rem > 1) this.repeatCounts[top] = rem - 1;
++                else this.stackSize = top;
++                continue;
+             }
++            if (modifier instanceof CountPlacement cp) {
++                int count = cp.count().sample(random);
++                if (count <= 0) {
++                    int s = this.stackSize;
++                    if (s == 0) return placed;
++                    int top = s - 1;
++                    curX = this.stackX[top];
++                    curY = this.stackY[top];
++                    curZ = this.stackZ[top];
++                    next = this.modifierIndices[top];
++                    int rem = this.repeatCounts[top];
++                    if (rem > 1) this.repeatCounts[top] = rem - 1;
++                    else this.stackSize = top;
++                    continue;
++                }
++                if (next < modCount) {
++                    if (count > 1) {
++                        this.pushStack(curX, curY, curZ, next, count - 1);
++                    }
++                    continue;
++                }
++                BlockPos immPos = mutableOrigin ? this.featureOriginPos.set(curX, curY, curZ) : new BlockPos(curX, curY, curZ);
++                for (int c = 0; c < count; ++c) {
++                    placed |= feature.place(this.level, this.generator, random, immPos);
++                    if (SharedConstants.DEBUG_FEATURE_COUNT) {
++                        FeatureCountTracker.featurePlaced(this.level.getLevel(), feature, topFeature);
++                    }
++                }
++                int s = this.stackSize;
++                if (s == 0) return placed;
++                int top = s - 1;
++                curX = this.stackX[top];
++                curY = this.stackY[top];
++                curZ = this.stackZ[top];
++                next = this.modifierIndices[top];
++                int rem = this.repeatCounts[top];
++                if (rem > 1) this.repeatCounts[top] = rem - 1;
++                else this.stackSize = top;
++                continue;
++            }
++            final Class<?> modCls = modifier.getClass();
++            if (modCls == NoiseBasedCountPlacement.class || modCls == NoiseThresholdCountPlacement.class) {
++                int count = ((RepeatingPlacement) modifier).count(random, scratch.set(curX, curY, curZ));
++                if (count <= 0) {
++                    int s = this.stackSize;
++                    if (s == 0) return placed;
++                    int top = s - 1;
++                    curX = this.stackX[top];
++                    curY = this.stackY[top];
++                    curZ = this.stackZ[top];
++                    next = this.modifierIndices[top];
++                    int rem = this.repeatCounts[top];
++                    if (rem > 1) this.repeatCounts[top] = rem - 1;
++                    else this.stackSize = top;
++                    continue;
++                }
++                if (next < modCount) {
++                    if (count > 1) {
++                        this.pushStack(curX, curY, curZ, next, count - 1);
++                    }
++                    continue;
++                }
++                BlockPos immPos = mutableOrigin ? this.featureOriginPos.set(curX, curY, curZ) : new BlockPos(curX, curY, curZ);
++                for (int c = 0; c < count; ++c) {
++                    placed |= feature.place(this.level, this.generator, random, immPos);
++                    if (SharedConstants.DEBUG_FEATURE_COUNT) {
++                        FeatureCountTracker.featurePlaced(this.level.getLevel(), feature, topFeature);
++                    }
++                }
++                int s = this.stackSize;
++                if (s == 0) return placed;
++                int top = s - 1;
++                curX = this.stackX[top];
++                curY = this.stackY[top];
++                curZ = this.stackZ[top];
++                next = this.modifierIndices[top];
++                int rem = this.repeatCounts[top];
++                if (rem > 1) this.repeatCounts[top] = rem - 1;
++                else this.stackSize = top;
++                continue;
++            }
++            if (modCls == EnvironmentScanPlacement.class) {
++                EnvironmentScanPlacement esp = (EnvironmentScanPlacement) modifier;
++                if (esp.directionOfSearch().getAxis() == net.minecraft.core.Direction.Axis.Y) {
++                    int foundY = esp.scanY(context, curX, curY, curZ, scratch);
++                    if (foundY == Integer.MIN_VALUE) {
++                        int s = this.stackSize;
++                        if (s == 0) return placed;
++                        int top = s - 1;
++                        curX = this.stackX[top];
++                        curY = this.stackY[top];
++                        curZ = this.stackZ[top];
++                        next = this.modifierIndices[top];
++                        int rem = this.repeatCounts[top];
++                        if (rem > 1) this.repeatCounts[top] = rem - 1;
++                        else this.stackSize = top;
++                        continue;
++                    }
++                    curY = foundY;
++                    if (next < modCount) continue;
++                    BlockPos placePos = mutableOrigin ? this.featureOriginPos.set(curX, curY, curZ) : new BlockPos(curX, curY, curZ);
++                    placed |= feature.place(this.level, this.generator, random, placePos);
++                    if (SharedConstants.DEBUG_FEATURE_COUNT) {
++                        FeatureCountTracker.featurePlaced(this.level.getLevel(), feature, topFeature);
++                    }
++                    int s = this.stackSize;
++                    if (s == 0) return placed;
++                    int top = s - 1;
++                    curX = this.stackX[top];
++                    curY = this.stackY[top];
++                    curZ = this.stackZ[top];
++                    next = this.modifierIndices[top];
++                    int rem = this.repeatCounts[top];
++                    if (rem > 1) this.repeatCounts[top] = rem - 1;
++                    else this.stackSize = top;
++                    continue;
++                }
++            }
++            if (modCls == OffsetPlacement.class) {
++                OffsetPlacement op = (OffsetPlacement) modifier;
++                curX += op.x().sample(random);
++                curY += op.y().sample(random);
++                curZ += op.z().sample(random);
++                if (next < modCount) continue;
++                BlockPos placePos = mutableOrigin ? this.featureOriginPos.set(curX, curY, curZ) : new BlockPos(curX, curY, curZ);
++                placed |= feature.place(this.level, this.generator, random, placePos);
++                if (SharedConstants.DEBUG_FEATURE_COUNT) {
++                    FeatureCountTracker.featurePlaced(this.level.getLevel(), feature, topFeature);
++                }
++                int s = this.stackSize;
++                if (s == 0) return placed;
++                int top = s - 1;
++                curX = this.stackX[top];
++                curY = this.stackY[top];
++                curZ = this.stackZ[top];
++                next = this.modifierIndices[top];
++                int rem = this.repeatCounts[top];
++                if (rem > 1) this.repeatCounts[top] = rem - 1;
++                else this.stackSize = top;
++                continue;
++            }
++            if (modCls == BiomeFilter.class || modCls == BlockPredicateFilter.class
++                    || modCls == RarityFilter.class || modCls == RandomChancePlacement.class
++                    || modCls == SurfaceWaterDepthFilter.class
++                    || modCls == SurfaceRelativeThresholdFilter.class) {
++                if (!((PlacementFilter) modifier).shouldPlace(context, random, scratch.set(curX, curY, curZ))) {
++                    int s = this.stackSize;
++                    if (s == 0) return placed;
++                    int top = s - 1;
++                    curX = this.stackX[top];
++                    curY = this.stackY[top];
++                    curZ = this.stackZ[top];
++                    next = this.modifierIndices[top];
++                    int rem = this.repeatCounts[top];
++                    if (rem > 1) this.repeatCounts[top] = rem - 1;
++                    else this.stackSize = top;
++                    continue;
++                }
++                if (next < modCount) continue;
++                BlockPos placePos = mutableOrigin ? this.featureOriginPos.set(curX, curY, curZ) : new BlockPos(curX, curY, curZ);
++                placed |= feature.place(this.level, this.generator, random, placePos);
++                if (SharedConstants.DEBUG_FEATURE_COUNT) {
++                    FeatureCountTracker.featurePlaced(this.level.getLevel(), feature, topFeature);
++                }
++                int s = this.stackSize;
++                if (s == 0) return placed;
++                int top = s - 1;
++                curX = this.stackX[top];
++                curY = this.stackY[top];
++                curZ = this.stackZ[top];
++                next = this.modifierIndices[top];
++                int rem = this.repeatCounts[top];
++                if (rem > 1) this.repeatCounts[top] = rem - 1;
++                else this.stackSize = top;
++                continue;
++            }
++            if (modCls == HeightRangePlacement.class) {
++                curY = ((HeightRangePlacement) modifier).height().sample(random, context);
++                if (next < modCount) continue;
++                BlockPos placePos = mutableOrigin ? this.featureOriginPos.set(curX, curY, curZ) : new BlockPos(curX, curY, curZ);
++                placed |= feature.place(this.level, this.generator, random, placePos);
++                if (SharedConstants.DEBUG_FEATURE_COUNT) {
++                    FeatureCountTracker.featurePlaced(this.level.getLevel(), feature, topFeature);
++                }
++                int s = this.stackSize;
++                if (s == 0) return placed;
++                int top = s - 1;
++                curX = this.stackX[top];
++                curY = this.stackY[top];
++                curZ = this.stackZ[top];
++                next = this.modifierIndices[top];
++                int rem = this.repeatCounts[top];
++                if (rem > 1) this.repeatCounts[top] = rem - 1;
++                else this.stackSize = top;
++                continue;
++            }
++            if (modCls == HeightmapPlacement.class) {
++                curY = context.getHeight(((HeightmapPlacement) modifier).heightmap(), curX, curZ);
++                if (curY <= context.getMinY()) {
++                    int s = this.stackSize;
++                    if (s == 0) return placed;
++                    int top = s - 1;
++                    curX = this.stackX[top];
++                    curY = this.stackY[top];
++                    curZ = this.stackZ[top];
++                    next = this.modifierIndices[top];
++                    int rem = this.repeatCounts[top];
++                    if (rem > 1) this.repeatCounts[top] = rem - 1;
++                    else this.stackSize = top;
++                    continue;
++                }
++                if (next < modCount) continue;
++                BlockPos placePos = mutableOrigin ? this.featureOriginPos.set(curX, curY, curZ) : new BlockPos(curX, curY, curZ);
++                placed |= feature.place(this.level, this.generator, random, placePos);
++                if (SharedConstants.DEBUG_FEATURE_COUNT) {
++                    FeatureCountTracker.featurePlaced(this.level.getLevel(), feature, topFeature);
++                }
++                int s = this.stackSize;
++                if (s == 0) return placed;
++                int top = s - 1;
++                curX = this.stackX[top];
++                curY = this.stackY[top];
++                curZ = this.stackZ[top];
++                next = this.modifierIndices[top];
++                int rem = this.repeatCounts[top];
++                if (rem > 1) this.repeatCounts[top] = rem - 1;
++                else this.stackSize = top;
++                continue;
++            }
++
++            modifier.modify(context, random, new BlockPos(curX, curY, curZ), this.modifiedAdder);
+ 
+-            return flag1;
++            int outputs = this.modifiedPositions.size();
++            if (next < modCount && outputs > 0) {
++                // Continue depth-first with the first result. Only siblings need
++                // stack entries, pushed in reverse to preserve placement and RNG order.
++                for (int k = outputs - 1; k > 0; --k) {
++                    BlockPos sib = this.modifiedPositions.get(k);
++                    this.pushStack(sib.getX(), sib.getY(), sib.getZ(), next, 1);
++                }
++                BlockPos first = this.modifiedPositions.get(0);
++                curX = first.getX();
++                curY = first.getY();
++                curZ = first.getZ();
++                this.modifiedPositions.clear();
++                continue;
++            }
++
++            for (int k = 0; k < outputs; ++k) {
++                placed |= feature.place(this.level, this.generator, random, this.modifiedPositions.get(k));
++                if (SharedConstants.DEBUG_FEATURE_COUNT) {
++                    FeatureCountTracker.featurePlaced(this.level.getLevel(), feature, topFeature);
++                }
++            }
++            this.modifiedPositions.clear();
++            int s = this.stackSize;
++            if (s == 0) return placed;
++            int top = s - 1;
++            curX = this.stackX[top];
++            curY = this.stackY[top];
++            curZ = this.stackZ[top];
++            next = this.modifierIndices[top];
++            int rem = this.repeatCounts[top];
++            if (rem > 1) this.repeatCounts[top] = rem - 1;
++            else this.stackSize = top;
+         }
+     }
+ }

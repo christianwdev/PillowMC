@@ -372,6 +372,7 @@ public final class ParallelChunkLighter {
         DataLayer[] blockLayers = EMPTY_LAYER_ARRAY;
         int blockCount = 0;
         try {
+            ws.flatSlabInitialized = false;
             if (hasSky) {
                 computeSkySelfSources(ws, minLightSec, worldSecCount, lightSecCount);
                 skyCount = extractSelfSourceLayers(ws, cx, cz, minLightSec, lightSecCount, true);
@@ -476,6 +477,75 @@ public final class ParallelChunkLighter {
 
         ws.qHead = 0;
         ws.qTail = 0;
+
+        if (net.minecraft.util.PillowNativeSimd.hasLightSkySelfSources()
+                && net.minecraft.util.PillowNativeSimd.hasLightBfsDrain()
+                && worldSecCount > 0 && lightSecCount > 0 && lightSecCount <= 32
+                && maxLightHeight == (lightSecCount << 4)) {
+            final int lTotal = 9 * lightSecCount;
+            final int wTotal = 9 * worldSecCount;
+            final int minCap = WorkState.LOW_HEAP ? 16 : 32;
+            ws.ensureSlabCapacity(Math.max(minCap, centerTop), lTotal, wTotal);
+            Arrays.fill(ws.slotToSlab, 0, lTotal, -1);
+            if (!ws.flatSlabInitialized) {
+                Arrays.fill(ws.wIdxToFlatSlab, 0, wTotal, -1);
+                ws.flatSlabUsed = 0;
+                ws.flatSlabInitialized = true;
+            }
+            ws.usingLightSlab = true;
+            final byte[] emptyShapeBytes = FlatBlockStateIndex.emptyShapeByteTable();
+            final java.lang.foreign.MemorySegment dampSeg = dampSegment(dampTable);
+            final java.lang.foreign.MemorySegment emptySeg = emptyShapeSegment(emptyShapeBytes);
+            final int[] state = ws.nativeState;
+            final LevelChunkSection[] sections = ws.sections;
+            for (int lsy = centerTop - 1; lsy >= 0; --lsy) {
+                int slot = centerLBase + lsy;
+                if (!needsLightSec[slot]) continue;
+                int secMinY = minLightY + (lsy << 4);
+                if (secMinY > maxAllH) {
+                    secFill[slot] = FILL_FIFTEEN;
+                    continue;
+                }
+                int wSec = lsy - 1;
+                boolean secAir = (wSec < 0 || wSec >= worldSecCount || secKind[centerWBase + wSec] == SEC_EMPTY);
+                short[] wFlat = (!secAir && wSec >= 0 && wSec < worldSecCount) ? secFlatIds[centerWBase + wSec] : null;
+                java.lang.foreign.MemorySegment wFlatSeg = wFlat != null
+                        ? sections[centerWBase + wSec].getFlatIdsSegment()
+                        : java.lang.foreign.MemorySegment.NULL;
+                if (ws.dirtyCount >= ws.lightSlabCap) {
+                    ws.ensureSlabCapacity(ws.lightSlabCap << 1, lTotal, wTotal);
+                }
+                while (ws.queue.length - ws.qTail < 4096) {
+                    ws.growQueue();
+                }
+                int slabIdx = ws.dirtyCount;
+                int rc = net.minecraft.util.PillowNativeSimd.lightSkySelfSourcesSegments(
+                        ch, ws.centerSkyHSeg,
+                        nEdge, ws.northEdgeHSeg, sEdge, ws.southEdgeHSeg,
+                        wEdge, ws.westEdgeHSeg, eEdge, ws.eastEdgeHSeg,
+                        secMinY, minLightY, secAir,
+                        wFlat, wFlatSeg,
+                        dampTable, dampSeg, emptyShapeBytes, emptySeg,
+                        ws.lightSlab, ws.lightSlabSeg, slabIdx << 12,
+                        ws.queue, ws.queueSeg, ws.qTail,
+                        state, ws.nativeStateSeg);
+                if (rc == 0) {
+                    if (state[1] != 0) {
+                        ws.slotToSlab[slot] = slabIdx;
+                        ws.dirtySlots[ws.dirtyCount++] = slot;
+                        secFill[slot] = FILL_ARRAY;
+                        ws.qTail = state[0];
+                    }
+                    if (state[2] == 0) {
+                        break;
+                    }
+                }
+            }
+            if (ws.qHead < ws.qTail) {
+                drainSelfSourceQueueNative(ws, worldSecCount, lightSecCount, maxLightHeight);
+            }
+            return;
+        }
 
         for (int lsy = centerTop - 1; lsy >= 0; --lsy) {
             int slot = centerLBase + lsy;
@@ -667,7 +737,7 @@ public final class ParallelChunkLighter {
     // Outward 3x3 BFS from centerChunk's own sources (no center-distance pruning, no floating-gap shortcut needed).
     private static void drainSelfSourceQueue(WorkState ws, int worldSecCount, int lightSecCount, int maxLightHeight) {
         if (net.minecraft.util.PillowNativeSimd.hasLightBfsDrain()
-                && (ws.qTail - ws.qHead) >= 8
+                && (ws.usingLightSlab || (ws.qTail - ws.qHead) >= 8)
                 && worldSecCount > 0
                 && lightSecCount > 0 && lightSecCount <= 32
                 && maxLightHeight == (lightSecCount << 4)) {
@@ -847,35 +917,101 @@ public final class ParallelChunkLighter {
         }
     }
 
+    private static volatile byte @Nullable [] cachedDampRef;
+    private static volatile java.lang.foreign.@Nullable MemorySegment cachedDampSeg;
+    private static volatile byte @Nullable [] cachedEmptyRef;
+    private static volatile java.lang.foreign.@Nullable MemorySegment cachedEmptySeg;
+    private static volatile short @Nullable [] cachedFaceRef;
+    private static volatile java.lang.foreign.@Nullable MemorySegment cachedFaceSeg;
+
+    private static java.lang.foreign.MemorySegment dampSegment(byte[] table) {
+        if (cachedDampRef == table) {
+            java.lang.foreign.MemorySegment seg = cachedDampSeg;
+            if (seg != null) return seg;
+        }
+        java.lang.foreign.MemorySegment seg = java.lang.foreign.MemorySegment.ofArray(table);
+        cachedDampSeg = seg;
+        cachedDampRef = table;
+        return seg;
+    }
+
+    private static java.lang.foreign.MemorySegment emptyShapeSegment(byte[] table) {
+        if (cachedEmptyRef == table) {
+            java.lang.foreign.MemorySegment seg = cachedEmptySeg;
+            if (seg != null) return seg;
+        }
+        java.lang.foreign.MemorySegment seg = java.lang.foreign.MemorySegment.ofArray(table);
+        cachedEmptySeg = seg;
+        cachedEmptyRef = table;
+        return seg;
+    }
+
+    private static java.lang.foreign.MemorySegment faceMaskSegment(short[] table) {
+        if (cachedFaceRef == table) {
+            java.lang.foreign.MemorySegment seg = cachedFaceSeg;
+            if (seg != null) return seg;
+        }
+        java.lang.foreign.MemorySegment seg = java.lang.foreign.MemorySegment.ofArray(table);
+        cachedFaceSeg = seg;
+        cachedFaceRef = table;
+        return seg;
+    }
+
     private static void drainSelfSourceQueueNative(WorkState ws, int worldSecCount, int lightSecCount, int maxLightHeight) {
         final int lTotal = 9 * lightSecCount;
         final int wTotal = 9 * worldSecCount;
         final int minCap = WorkState.LOW_HEAP ? 16 : 32;
         ws.ensureSlabCapacity(Math.max(minCap, ws.dirtyCount + (WorkState.LOW_HEAP ? 4 : 16)), lTotal, wTotal);
         final int[] slotToSlab = ws.slotToSlab;
-        Arrays.fill(slotToSlab, 0, lTotal, -1);
+        final boolean alreadyInSlab = ws.usingLightSlab;
+        if (!alreadyInSlab) {
+            Arrays.fill(slotToSlab, 0, lTotal, -1);
+        }
         final int[] wIdxToFlat = ws.wIdxToFlatSlab;
-        Arrays.fill(wIdxToFlat, 0, wTotal, -1);
-        ws.flatSlabUsed = 0;
+        if (!ws.flatSlabInitialized) {
+            Arrays.fill(wIdxToFlat, 0, wTotal, -1);
+            ws.flatSlabUsed = 0;
+            ws.flatSlabInitialized = true;
+        }
 
         // Seed contiguous lightSlab with the already-dirty initial source sections (typically 2-6 slots)
+        // AND pre-seed their flat block sections into flatSlab to eliminate initial rc == 1 pause/resume round-trips!
         final int initDirty = ws.dirtyCount;
         final byte[] lightSlabInit = ws.lightSlab;
         final int[] dirtySlotsInit = ws.dirtySlots;
         final byte[][] secBufs = ws.secBufs;
+        final short[][] secFlatIds = ws.secFlatIds;
         for (int i = 0; i < initDirty; ++i) {
             int slot = dirtySlotsInit[i];
-            slotToSlab[slot] = i;
-            System.arraycopy(secBufs[slot], 0, lightSlabInit, i << 12, 4096);
+            if (!alreadyInSlab) {
+                slotToSlab[slot] = i;
+                System.arraycopy(secBufs[slot], 0, lightSlabInit, i << 12, 4096);
+            }
+            int cidx = slot / lightSecCount;
+            int wSec = (slot - cidx * lightSecCount) - 1;
+            if (wSec >= 0 && wSec < worldSecCount) {
+                int wIdx = cidx * worldSecCount + wSec;
+                if (wIdxToFlat[wIdx] == -1 && ws.secKind[wIdx] == SEC_MIXED) {
+                    short[] flat = secFlatIds[wIdx];
+                    if (flat != null && flat.length >= 4096) {
+                        int fIdx = ws.flatSlabUsed++;
+                        ws.ensureFlatSlabCapacity(fIdx + 1);
+                        System.arraycopy(flat, 0, ws.flatSlab, fIdx << 12, 4096);
+                        wIdxToFlat[wIdx] = fIdx;
+                    }
+                }
+            }
         }
         ws.usingLightSlab = true;
 
         final byte[] dampTable = FlatBlockStateIndex.lightDampTable();
         final byte[] emptyShapeBytes = FlatBlockStateIndex.emptyShapeByteTable();
         final short[] faceMaskTable = FlatBlockStateIndex.faceOcclusionMaskTable();
+        final java.lang.foreign.MemorySegment dampSeg = dampSegment(dampTable);
+        final java.lang.foreign.MemorySegment emptySeg = emptyShapeSegment(emptyShapeBytes);
+        final java.lang.foreign.MemorySegment faceSeg = faceMaskSegment(faceMaskTable);
         final boolean[] emptyShapeTable = FlatBlockStateIndex.emptyShapeTable();
         final BlockState[] byIdTable = FlatBlockStateIndex.byIdTable();
-        final short[][] secFlatIds = ws.secFlatIds;
         final int[] state = ws.nativeState;
         state[0] = ws.qHead;
         state[1] = ws.qTail;
@@ -883,15 +1019,16 @@ public final class ParallelChunkLighter {
         state[3] = -1;
 
         while (state[0] < state[1]) {
-            int rc = net.minecraft.util.PillowNativeSimd.lightBfsDrain(
-                    ws.queue, state,
-                    ws.lightSlab, ws.lightSlabCap,
-                    ws.slotToSlab, ws.secFill, ws.dirtySlots,
-                    ws.colTopSec, ws.secKind,
-                    ws.wIdxToFlatSlab, ws.flatSlab, ws.flatSlabCap,
-                    dampTable, emptyShapeBytes, faceMaskTable,
+            int rc = net.minecraft.util.PillowNativeSimd.lightBfsDrainSegments(
+                    ws.queue, ws.queueSeg, state, ws.nativeStateSeg,
+                    ws.lightSlab, ws.lightSlabSeg, ws.lightSlabCap,
+                    ws.slotToSlab, ws.slotToSlabSeg, ws.secFill, ws.secFillSeg, ws.dirtySlots, ws.dirtySlotsSeg,
+                    ws.colTopSec, ws.colTopSecSeg, ws.secKind, ws.secKindSeg,
+                    ws.wIdxToFlatSlab, ws.wIdxToFlatSlabSeg, ws.flatSlab, ws.flatSlabSeg, ws.flatSlabCap,
+                    dampTable, dampSeg, emptyShapeBytes, emptySeg, faceMaskTable, faceSeg,
                     worldSecCount, lightSecCount, maxLightHeight, 32768,
-                    ws.hasNeighborSkyPrune ? ws.neighborSkyMinY : null);
+                    ws.hasNeighborSkyPrune ? ws.neighborSkyMinY : null,
+                    ws.hasNeighborSkyPrune ? ws.neighborSkyMinYSeg : java.lang.foreign.MemorySegment.NULL);
             if (rc == 0) {
                 break;
             }
@@ -923,7 +1060,7 @@ public final class ParallelChunkLighter {
                     }
                 }
             } else if (rc == 2) {
-                ws.queue = Arrays.copyOf(ws.queue, ws.queue.length << 1);
+                ws.growQueue();
             } else if (rc == 3) {
                 ws.ensureSlabCapacity(ws.lightSlabCap << 1, lTotal, wTotal);
             } else {
@@ -1109,6 +1246,35 @@ public final class ParallelChunkLighter {
         }
     }
 
+    private static final int LIGHT_SLICE_POOL_MAX = WorkState.LOW_HEAP ? 0 : 4096;
+    private static final java.util.concurrent.ConcurrentLinkedQueue<byte[]> LIGHT_SLICE_POOL = new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private static final java.util.concurrent.atomic.AtomicInteger LIGHT_SLICE_POOL_SIZE = new java.util.concurrent.atomic.AtomicInteger();
+
+    static byte[] borrowLightSlice() {
+        if (LIGHT_SLICE_POOL_MAX > 0) {
+            byte[] b = LIGHT_SLICE_POOL.poll();
+            if (b != null) {
+                LIGHT_SLICE_POOL_SIZE.decrementAndGet();
+                return b;
+            }
+        }
+        return new byte[2048];
+    }
+
+    public static void recycleLightSlice(@Nullable DataLayer layer) {
+        if (LIGHT_SLICE_POOL_MAX <= 0 || layer == null) {
+            return;
+        }
+        byte[] b = layer.rawExpandedDataOrNull();
+        if (b != null && LIGHT_SLICE_POOL_SIZE.get() < LIGHT_SLICE_POOL_MAX) {
+            if (LIGHT_SLICE_POOL_SIZE.incrementAndGet() <= LIGHT_SLICE_POOL_MAX) {
+                LIGHT_SLICE_POOL.offer(b);
+            } else {
+                LIGHT_SLICE_POOL_SIZE.decrementAndGet();
+            }
+        }
+    }
+
     private static int extractSelfSourceLayers(
             WorkState ws, int cx, int cz, int minLightSec, int lightSecCount, boolean includeCenterFull15) {
         int count = 0;
@@ -1133,7 +1299,7 @@ public final class ParallelChunkLighter {
             DataLayer dl;
             if (useSlab) {
                 int slabIdx = slotToSlab[slot];
-                dl = packNibbleLayerSlice(lightSlab, slabIdx << 12, packBuf);
+                dl = packNibbleLayerSlice(ws, lightSlab, slabIdx << 12, packBuf);
             } else {
                 dl = packNibbleLayer(secBufs[slot], packBuf);
             }
@@ -1149,12 +1315,20 @@ public final class ParallelChunkLighter {
     }
 
     private static @Nullable DataLayer packNibbleLayerSlice(byte[] slab, int base, byte[] packBuf) {
+        return packNibbleLayerSlice(null, slab, base, packBuf);
+    }
+
+    private static @Nullable DataLayer packNibbleLayerSlice(@Nullable WorkState ws, byte[] slab, int base, byte[] packBuf) {
         if (net.minecraft.util.PillowNativeSimd.hasPackLightNibbles()) {
-            int uniform = net.minecraft.util.PillowNativeSimd.packLightNibbles(slab, base, packBuf);
+            int uniform = ws != null
+                    ? net.minecraft.util.PillowNativeSimd.packLightNibblesSegments(slab, ws.lightSlabSeg, base, packBuf, ws.packBufSeg)
+                    : net.minecraft.util.PillowNativeSimd.packLightNibbles(slab, base, packBuf);
             if (uniform >= 0) {
                 return uniform == 0 ? null : new DataLayer(uniform);
             }
-            return new DataLayer(Arrays.copyOf(packBuf, 2048));
+            byte[] out = borrowLightSlice();
+            System.arraycopy(packBuf, 0, out, 0, 2048);
+            return new DataLayer(out);
         }
         final int first = slab[base] & 15;
         int diff = 0;
@@ -1170,7 +1344,7 @@ public final class ParallelChunkLighter {
             int b7 = slab[p + 7] & 15;
             diff |= (b0 ^ first) | (b1 ^ first) | (b2 ^ first) | (b3 ^ first) | (b4 ^ first) | (b5 ^ first) | (b6 ^ first) | (b7 ^ first);
             if (diff != 0) {
-                byte[] out = new byte[2048];
+                byte[] out = borrowLightSlice();
                 if (i > 0) {
                     byte fill = (byte) (first | (first << 4));
                     Arrays.fill(out, 0, i >>> 1, fill);
@@ -1207,9 +1381,9 @@ public final class ParallelChunkLighter {
             int b7 = src[i + 7] & 15;
             diff |= (b0 ^ first) | (b1 ^ first) | (b2 ^ first) | (b3 ^ first) | (b4 ^ first) | (b5 ^ first) | (b6 ^ first) | (b7 ^ first);
             if (diff != 0) {
-                // Pack remaining directly into a fresh 2048-byte array (swapSectionMap compacts once on publish;
+                // Pack remaining directly into a pooled 2048-byte array (swapSectionMap compacts once on publish;
                 // skipping redundant intermediate DataLayer.fromStorageCopy avoids 9x indexRows churn during merge).
-                byte[] out = new byte[2048];
+                byte[] out = borrowLightSlice();
                 if (i > 0) {
                     byte fill = (byte) (first | (first << 4));
                     Arrays.fill(out, 0, i >>> 1, fill);
@@ -2342,16 +2516,23 @@ public final class ParallelChunkLighter {
     private static final class WorkState {
         final ChunkAccess[] chunks = new ChunkAccess[9];
         final int[] colTopSec = new int[9];
+        final java.lang.foreign.MemorySegment colTopSecSeg = java.lang.foreign.MemorySegment.ofArray(colTopSec);
         final int[] colBottomSec = new int[9];
         final int[] colNonEmptyMask = new int[9];
         final int[] colHorizMask = new int[9];
         final int[] skyH = new int[48 * 48];
         final int[] centerSkyH = new int[256];
+        final java.lang.foreign.MemorySegment centerSkyHSeg = java.lang.foreign.MemorySegment.ofArray(centerSkyH);
         final int[] northEdgeH = new int[16];
+        final java.lang.foreign.MemorySegment northEdgeHSeg = java.lang.foreign.MemorySegment.ofArray(northEdgeH);
         final int[] southEdgeH = new int[16];
+        final java.lang.foreign.MemorySegment southEdgeHSeg = java.lang.foreign.MemorySegment.ofArray(southEdgeH);
         final int[] westEdgeH = new int[16];
+        final java.lang.foreign.MemorySegment westEdgeHSeg = java.lang.foreign.MemorySegment.ofArray(westEdgeH);
         final int[] eastEdgeH = new int[16];
+        final java.lang.foreign.MemorySegment eastEdgeHSeg = java.lang.foreign.MemorySegment.ofArray(eastEdgeH);
         final byte[] packBuf = new byte[2048];
+        final java.lang.foreign.MemorySegment packBufSeg = java.lang.foreign.MemorySegment.ofArray(packBuf);
         long[] outKeys = new long[64];
         DataLayer[] outLayers = new DataLayer[64];
 
@@ -2370,15 +2551,18 @@ public final class ParallelChunkLighter {
         int allocLightSecs;
         LevelChunkSection[] sections;
         byte[] secKind;
+        java.lang.foreign.MemorySegment secKindSeg = java.lang.foreign.MemorySegment.NULL;
         BlockState[] secSingle;
         short[][] secFlatIds;
         boolean[] secNonEmpty;
         boolean[] needsLightSec;
         byte[] secFill;
+        java.lang.foreign.MemorySegment secFillSeg = java.lang.foreign.MemorySegment.NULL;
         byte[][] secBufs;
 
         // Track dirty slots with allocated byte[4096] buffers for O(dirty) cleanup
         int[] dirtySlots = new int[64];
+        java.lang.foreign.MemorySegment dirtySlotsSeg = java.lang.foreign.MemorySegment.ofArray(dirtySlots);
         int dirtyCount = 0;
 
         // Reusable pool of zeroed byte[4096] buffers
@@ -2387,6 +2571,7 @@ public final class ParallelChunkLighter {
 
         // Flat dynamic int queue
         int[] queue = new int[65536];
+        java.lang.foreign.MemorySegment queueSeg = java.lang.foreign.MemorySegment.ofArray(queue);
         int qHead;
         int qTail;
 
@@ -2395,31 +2580,47 @@ public final class ParallelChunkLighter {
         final int[] watchedEpochs = new int[8];
         final long[] watchedModSums = new long[8];
         final int[] neighborSkyMinY = new int[9 * 256];
+        final java.lang.foreign.MemorySegment neighborSkyMinYSeg = java.lang.foreign.MemorySegment.ofArray(neighborSkyMinY);
         boolean hasNeighborSkyPrune;
         final int[] nativeState = new int[4];
+        final java.lang.foreign.MemorySegment nativeStateSeg = java.lang.foreign.MemorySegment.ofArray(nativeState);
         boolean usingLightSlab;
         byte[] lightSlab = new byte[0];
+        java.lang.foreign.MemorySegment lightSlabSeg = java.lang.foreign.MemorySegment.ofArray(lightSlab);
         int lightSlabCap;
         int[] slotToSlab = new int[0];
+        java.lang.foreign.MemorySegment slotToSlabSeg = java.lang.foreign.MemorySegment.ofArray(slotToSlab);
         int[] wIdxToFlatSlab = new int[0];
+        java.lang.foreign.MemorySegment wIdxToFlatSlabSeg = java.lang.foreign.MemorySegment.ofArray(wIdxToFlatSlab);
         short[] flatSlab = new short[0];
+        java.lang.foreign.MemorySegment flatSlabSeg = java.lang.foreign.MemorySegment.ofArray(flatSlab);
         int flatSlabCap;
         int flatSlabUsed;
+        boolean flatSlabInitialized;
+
+        void growQueue() {
+            this.queue = Arrays.copyOf(this.queue, this.queue.length << 1);
+            this.queueSeg = java.lang.foreign.MemorySegment.ofArray(this.queue);
+        }
 
         void ensureSlabCapacity(int minCap, int lTotal, int wTotal) {
             if (this.slotToSlab.length < lTotal) {
                 this.slotToSlab = new int[Math.max(lTotal, 288)];
+                this.slotToSlabSeg = java.lang.foreign.MemorySegment.ofArray(this.slotToSlab);
             }
             if (this.wIdxToFlatSlab.length < wTotal) {
                 this.wIdxToFlatSlab = new int[Math.max(wTotal, 270)];
+                this.wIdxToFlatSlabSeg = java.lang.foreign.MemorySegment.ofArray(this.wIdxToFlatSlab);
             }
             if (this.lightSlabCap < minCap) {
                 int newCap = Math.max(minCap, Math.max(LOW_HEAP ? 16 : 32, this.lightSlabCap << 1));
                 this.lightSlab = Arrays.copyOf(this.lightSlab, newCap << 12);
+                this.lightSlabSeg = java.lang.foreign.MemorySegment.ofArray(this.lightSlab);
                 this.lightSlabCap = newCap;
             }
             if (this.dirtySlots.length < this.lightSlabCap) {
                 this.dirtySlots = Arrays.copyOf(this.dirtySlots, this.lightSlabCap);
+                this.dirtySlotsSeg = java.lang.foreign.MemorySegment.ofArray(this.dirtySlots);
             }
         }
 
@@ -2427,6 +2628,7 @@ public final class ParallelChunkLighter {
             if (this.flatSlabCap < minCap) {
                 int newCap = Math.max(minCap, Math.max(16, this.flatSlabCap << 1));
                 this.flatSlab = Arrays.copyOf(this.flatSlab, newCap << 12);
+                this.flatSlabSeg = java.lang.foreign.MemorySegment.ofArray(this.flatSlab);
                 this.flatSlabCap = newCap;
             }
         }
@@ -2453,11 +2655,13 @@ public final class ParallelChunkLighter {
                 int lTotal = 9 * this.allocLightSecs;
                 this.sections = new LevelChunkSection[wTotal];
                 this.secKind = new byte[wTotal];
+                this.secKindSeg = java.lang.foreign.MemorySegment.ofArray(this.secKind);
                 this.secSingle = new BlockState[wTotal];
                 this.secFlatIds = new short[wTotal][];
                 this.secNonEmpty = new boolean[lTotal];
                 this.needsLightSec = new boolean[lTotal];
                 this.secFill = new byte[lTotal];
+                this.secFillSeg = java.lang.foreign.MemorySegment.ofArray(this.secFill);
                 this.secBufs = new byte[lTotal][];
             } else {
                 Arrays.fill(this.secFill, 0, 9 * lightSecCount, FILL_ZERO);
@@ -2485,6 +2689,7 @@ public final class ParallelChunkLighter {
             this.secBufs[slot] = buf;
             if (this.dirtyCount == this.dirtySlots.length) {
                 this.dirtySlots = Arrays.copyOf(this.dirtySlots, this.dirtySlots.length * 2);
+                this.dirtySlotsSeg = java.lang.foreign.MemorySegment.ofArray(this.dirtySlots);
             }
             this.dirtySlots[this.dirtyCount++] = slot;
             return buf;
@@ -2498,13 +2703,16 @@ public final class ParallelChunkLighter {
             if (LOW_HEAP) {
                 if (this.queue.length > 65536) {
                     this.queue = new int[65536];
+                    this.queueSeg = java.lang.foreign.MemorySegment.ofArray(this.queue);
                 }
                 if (this.lightSlabCap > 16) {
                     this.lightSlab = new byte[0];
+                    this.lightSlabSeg = java.lang.foreign.MemorySegment.ofArray(this.lightSlab);
                     this.lightSlabCap = 0;
                 }
                 if (this.flatSlabCap > 16) {
                     this.flatSlab = new short[0];
+                    this.flatSlabSeg = java.lang.foreign.MemorySegment.ofArray(this.flatSlab);
                     this.flatSlabCap = 0;
                 }
             }
@@ -2540,7 +2748,7 @@ public final class ParallelChunkLighter {
         void enqueue(int packed) {
             int t = this.qTail;
             if (t == this.queue.length) {
-                this.queue = Arrays.copyOf(this.queue, this.queue.length * 2);
+                this.growQueue();
             }
             this.queue[t] = packed;
             this.qTail = t + 1;

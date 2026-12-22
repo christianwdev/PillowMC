@@ -1,0 +1,114 @@
+diff --git a/src/main/java/net/minecraft/world/ticks/ProtoChunkTicks.java b/src/main/java/net/minecraft/world/ticks/ProtoChunkTicks.java
+index 1223b99..5d5c3df 100644
+--- a/src/main/java/net/minecraft/world/ticks/ProtoChunkTicks.java
++++ b/src/main/java/net/minecraft/world/ticks/ProtoChunkTicks.java
+@@ -1,5 +1,6 @@
+ package net.minecraft.world.ticks;
+ 
++import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+ import it.unimi.dsi.fastutil.objects.ObjectOpenCustomHashSet;
+ import java.util.ArrayList;
+ import java.util.List;
+@@ -10,29 +11,94 @@ import net.minecraft.core.BlockPos;
+ public class ProtoChunkTicks<T> implements TickContainerAccess<T>, SerializableTickContainer<T> {
+ 
+     private final List<SavedTick<T>> ticks = new ArrayList();
+-    private final Set<SavedTick<?>> ticksPerPosition;
++    private Set<SavedTick<?>> ticksPerPosition;
++    // PillowMC: single-type primitive pos dedup fast path eliminates duplicate SavedTick & BlockPos.immutable() allocs (e.g. multi-face leaf edges)
++    private T singleType;
++    private LongOpenHashSet singleTypePositions;
+ 
+-    public ProtoChunkTicks() {
+-        this.ticksPerPosition = new ObjectOpenCustomHashSet(SavedTick.UNIQUE_TICK_HASH);
++    private static boolean canPackPos(BlockPos pos) {
++        int x = pos.getX();
++        int y = pos.getY();
++        int z = pos.getZ();
++        return x >= -33554432 && x <= 33554431 && z >= -33554432 && z <= 33554431 && y >= -2048 && y <= 2047;
++    }
++
++    private void promoteToFullSet() {
++        ObjectOpenCustomHashSet<SavedTick<?>> set = new ObjectOpenCustomHashSet<>(
++                Math.max(16, this.ticks.size() * 2), SavedTick.UNIQUE_TICK_HASH);
++        for (int i = 0, len = this.ticks.size(); i < len; ++i) {
++            set.add(this.ticks.get(i));
++        }
++        this.ticksPerPosition = set;
++        this.singleType = null;
++        this.singleTypePositions = null;
++    }
++
++    public void scheduleDirect(T type, BlockPos pos, TickPriority priority) {
++        if (this.ticksPerPosition == null && canPackPos(pos)) {
++            long packed = pos.asLong();
++            if (this.singleTypePositions == null) {
++                this.singleType = type;
++                this.singleTypePositions = new LongOpenHashSet(16);
++                this.singleTypePositions.add(packed);
++                this.ticks.add(new SavedTick<>(type, pos.immutable(), 0, priority));
++                return;
++            }
++            if (this.singleType == type) {
++                if (this.singleTypePositions.add(packed)) {
++                    this.ticks.add(new SavedTick<>(type, pos.immutable(), 0, priority));
++                }
++                return;
++            }
++            this.promoteToFullSet();
++        }
++        if (this.ticksPerPosition == null) {
++            this.promoteToFullSet();
++        }
++        SavedTick<T> saved = new SavedTick<>(type, pos.immutable(), 0, priority);
++        if (this.ticksPerPosition.add(saved)) {
++            this.ticks.add(saved);
++        }
+     }
+ 
+     @Override
+     public void schedule(ScheduledTick<T> tick) {
+-        SavedTick<T> savedtick = new SavedTick<T>(tick.type(), tick.pos(), 0, tick.priority());
+-
+-        this.schedule(savedtick);
++        this.scheduleDirect(tick.type(), tick.pos(), tick.priority());
+     }
+ 
+     private void schedule(SavedTick<T> newTick) {
++        if (this.ticksPerPosition == null && canPackPos(newTick.pos())) {
++            long packed = newTick.pos().asLong();
++            if (this.singleTypePositions == null) {
++                this.singleType = newTick.type();
++                this.singleTypePositions = new LongOpenHashSet(16);
++                this.singleTypePositions.add(packed);
++                this.ticks.add(newTick);
++                return;
++            }
++            if (this.singleType == newTick.type()) {
++                if (this.singleTypePositions.add(packed)) {
++                    this.ticks.add(newTick);
++                }
++                return;
++            }
++            this.promoteToFullSet();
++        }
++        if (this.ticksPerPosition == null) {
++            this.promoteToFullSet();
++        }
+         if (this.ticksPerPosition.add(newTick)) {
+             this.ticks.add(newTick);
+         }
+-
+     }
+ 
+     @Override
+     public boolean hasScheduledTick(BlockPos pos, T type) {
+-        return this.ticksPerPosition.contains(SavedTick.probe(type, pos));
++        if (this.ticksPerPosition != null) {
++            return this.ticksPerPosition.contains(SavedTick.probe(type, pos));
++        }
++        return this.singleTypePositions != null && this.singleType == type && canPackPos(pos)
++                && this.singleTypePositions.contains(pos.asLong());
+     }
+ 
+     @Override

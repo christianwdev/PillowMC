@@ -1,0 +1,214 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/placement/PlacedFeature.java b/src/main/java/net/minecraft/world/level/levelgen/placement/PlacedFeature.java
+index 0afb676..5001aa1 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/placement/PlacedFeature.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/placement/PlacedFeature.java
+@@ -2,8 +2,10 @@ package net.minecraft.world.level.levelgen.placement;
+ 
+ import com.mojang.serialization.Codec;
+ import com.mojang.serialization.codecs.RecordCodecBuilder;
++import java.util.ArrayList;
+ import java.util.List;
+ import java.util.Optional;
++import java.util.function.Consumer;
+ import java.util.stream.Stream;
+ import net.minecraft.SharedConstants;
+ import net.minecraft.core.BlockPos;
+@@ -17,7 +19,6 @@ import net.minecraft.world.level.WorldGenLevel;
+ import net.minecraft.world.level.chunk.ChunkGenerator;
+ import net.minecraft.world.level.levelgen.feature.ConfiguredFeature;
+ import net.minecraft.world.level.levelgen.feature.FeatureCountTracker;
+-import org.apache.commons.lang3.mutable.MutableBoolean;
+ 
+ public record PlacedFeature(Holder<ConfiguredFeature<?, ?>> feature, List<PlacementModifier> placement) {
+ 
+@@ -28,40 +29,174 @@ public record PlacedFeature(Holder<ConfiguredFeature<?, ?>> feature, List<Placem
+             return placedfeature.placement;
+         })).apply(instance, PlacedFeature::new);
+     });
+-    public static final Codec<Holder<PlacedFeature>> CODEC = RegistryFileCodec.<Holder<PlacedFeature>>create(Registries.PLACED_FEATURE, PlacedFeature.DIRECT_CODEC);
++    public static final Codec<Holder<PlacedFeature>> CODEC = RegistryFileCodec.create(Registries.PLACED_FEATURE, PlacedFeature.DIRECT_CODEC);
+     public static final Codec<HolderSet<PlacedFeature>> LIST_CODEC = RegistryCodecs.homogeneousList(Registries.PLACED_FEATURE, PlacedFeature.DIRECT_CODEC);
+     public static final Codec<List<HolderSet<PlacedFeature>>> LIST_OF_LISTS_CODEC = RegistryCodecs.homogeneousList(Registries.PLACED_FEATURE, PlacedFeature.DIRECT_CODEC, true).listOf();
+ 
+     public boolean place(WorldGenLevel level, ChunkGenerator generator, RandomSource random, BlockPos origin) {
++        if (this.placement.isEmpty() && !SharedConstants.DEBUG_FEATURE_COUNT) {
++            return this.feature.value().place(level, generator, random, origin);
++        }
+         return this.placeWithContext(new PlacementContext(level, generator, Optional.empty()), random, origin);
+     }
+ 
+     public boolean placeWithBiomeCheck(WorldGenLevel level, ChunkGenerator generator, RandomSource random, BlockPos origin) {
++        if (this.placement.isEmpty() && !SharedConstants.DEBUG_FEATURE_COUNT) {
++            return this.feature.value().place(level, generator, random, origin);
++        }
+         return this.placeWithContext(new PlacementContext(level, generator, Optional.of(this)), random, origin);
+     }
+ 
+-    private boolean placeWithContext(PlacementContext context, RandomSource random, BlockPos origin) {
+-        Stream<BlockPos> stream = Stream.of(origin);
++    // PillowMC: pass 3x3 chunk biome-feature uniformity guarantee so BiomeFilter can skip Voronoi biome lookup
++    public boolean placeWithBiomeCheck(WorldGenLevel level, ChunkGenerator generator, RandomSource random, BlockPos origin, boolean allCenterBiomesHaveFeature, int guaranteedChunkX, int guaranteedChunkZ) {
++        if (this.placement.isEmpty() && !SharedConstants.DEBUG_FEATURE_COUNT) {
++            return this.feature.value().place(level, generator, random, origin);
++        }
++        return this.placeWithContext(new PlacementContext(level, generator, Optional.of(this), allCenterBiomesHaveFeature, guaranteedChunkX, guaranteedChunkZ), random, origin);
++    }
++
++    // PillowMC Wave 10E/18D: zero-stream pooled iterative placement stack + direct PlacementFilter & EnvironmentScanPlacement.scanY fast paths
++    private static final class PlacementScratch {
++        int[] stackX = new int[16];
++        int[] stackY = new int[16];
++        int[] stackZ = new int[16];
++        int[] modIndices = new int[16];
++        int stackSize;
++        final ArrayList<BlockPos> collected = new ArrayList<>(16);
++        final Consumer<BlockPos> collector = this.collected::add;
++        final BlockPos.MutableBlockPos scratchPos = new BlockPos.MutableBlockPos();
+ 
+-        for (PlacementModifier placementmodifier : this.placement) {
+-            stream = stream.flatMap((blockpos1) -> {
+-                return placementmodifier.getPositions(context, random, blockpos1);
+-            });
++        void push(int x, int y, int z, int modIdx) {
++            int s = this.stackSize;
++            if (s == this.stackX.length) {
++                int n = s << 1;
++                this.stackX = java.util.Arrays.copyOf(this.stackX, n);
++                this.stackY = java.util.Arrays.copyOf(this.stackY, n);
++                this.stackZ = java.util.Arrays.copyOf(this.stackZ, n);
++                this.modIndices = java.util.Arrays.copyOf(this.modIndices, n);
++            }
++            this.stackX[s] = x;
++            this.stackY[s] = y;
++            this.stackZ[s] = z;
++            this.modIndices[s] = modIdx;
++            this.stackSize = s + 1;
+         }
++    }
++
++    private static final class PoolFrame {
++        final PlacementScratch[] stack = new PlacementScratch[4];
++        int depth;
++    }
+ 
+-        ConfiguredFeature<?, ?> configuredfeature = this.feature.value();
+-        MutableBoolean mutableboolean = new MutableBoolean();
++    private static final net.minecraft.util.IdleScratch<PoolFrame> POOL =
++            new net.minecraft.util.IdleScratch<>(PoolFrame::new);
+ 
+-        stream.forEach((blockpos1) -> {
+-            if (configuredfeature.place(context.getLevel(), context.generator(), random, blockpos1)) {
+-                mutableboolean.setTrue();
+-                if (SharedConstants.DEBUG_FEATURE_COUNT) {
+-                    FeatureCountTracker.featurePlaced(context.getLevel().getLevel(), configuredfeature, context.topFeature());
++    private boolean placeWithContext(PlacementContext context, RandomSource random, BlockPos origin) {
++        PoolFrame frame = POOL.get();
++        int idx = frame.depth;
++        PlacementScratch sc;
++        boolean pooled;
++        if (idx < frame.stack.length) {
++            sc = frame.stack[idx];
++            if (sc == null) {
++                sc = new PlacementScratch();
++                frame.stack[idx] = sc;
++            }
++            frame.depth = idx + 1;
++            pooled = true;
++        } else {
++            sc = new PlacementScratch();
++            pooled = false;
++        }
++        try {
++            return placeWithScratch(sc, context, random, origin);
++        } finally {
++            sc.stackSize = 0;
++            sc.collected.clear();
++            if (pooled) {
++                frame.depth = idx;
++            }
++        }
++    }
++
++    private boolean placeWithScratch(PlacementScratch sc, PlacementContext context, RandomSource random, BlockPos origin) {
++        final List<PlacementModifier> modifiers = this.placement;
++        final int modCount = modifiers.size();
++        final ConfiguredFeature<?, ?> configuredfeature = this.feature.value();
++        final WorldGenLevel level = context.getLevel();
++        final ChunkGenerator generator = context.generator();
++        final BlockPos.MutableBlockPos scratchPos = sc.scratchPos;
++        final ArrayList<BlockPos> collected = sc.collected;
++        final Consumer<BlockPos> collector = sc.collector;
++
++        boolean placedAny = false;
++        sc.stackSize = 0;
++        sc.push(origin.getX(), origin.getY(), origin.getZ(), 0);
++
++        while (sc.stackSize > 0) {
++            int top = --sc.stackSize;
++            int px = sc.stackX[top];
++            int py = sc.stackY[top];
++            int pz = sc.stackZ[top];
++            int mi = sc.modIndices[top];
++
++            while (mi < modCount) {
++                PlacementModifier mod = modifiers.get(mi);
++                if (mod instanceof PlacementFilter pf) {
++                    if (!pf.shouldPlace(context, random, scratchPos.set(px, py, pz))) {
++                        mi = -1;
++                        break;
++                    }
++                    ++mi;
++                } else if (mod.getClass() == EnvironmentScanPlacement.class) {
++                    int matchedY = ((EnvironmentScanPlacement) mod).scanY(context, px, py, pz, scratchPos);
++                    if (matchedY == Integer.MIN_VALUE) {
++                        mi = -1;
++                        break;
++                    }
++                    py = matchedY;
++                    ++mi;
++                } else {
++                    collected.clear();
++                    mod.getPositions(context, random, new BlockPos(px, py, pz)).forEach(collector);
++                    int n = collected.size();
++                    if (n == 0) {
++                        mi = -1;
++                        break;
++                    }
++                    if (n == 1) {
++                        BlockPos only = collected.get(0);
++                        px = only.getX();
++                        py = only.getY();
++                        pz = only.getZ();
++                        collected.clear();
++                        ++mi;
++                    } else {
++                        int nextMod = mi + 1;
++                        for (int i = n - 1; i >= 1; --i) {
++                            BlockPos bp = collected.get(i);
++                            sc.push(bp.getX(), bp.getY(), bp.getZ(), nextMod);
++                        }
++                        BlockPos first = collected.get(0);
++                        px = first.getX();
++                        py = first.getY();
++                        pz = first.getZ();
++                        collected.clear();
++                        mi = nextMod;
++                    }
+                 }
+             }
+ 
+-        });
+-        return mutableboolean.isTrue();
++            if (mi == modCount) {
++                if (configuredfeature.place(level, generator, random, new BlockPos(px, py, pz))) {
++                    placedAny = true;
++                    if (SharedConstants.DEBUG_FEATURE_COUNT) {
++                        FeatureCountTracker.featurePlaced(level.getLevel(), configuredfeature, context.topFeature());
++                    }
++                }
++            }
++        }
++        return placedAny;
+     }
+ 
+     public Stream<Holder<ConfiguredFeature<?, ?>>> getFeatures() {

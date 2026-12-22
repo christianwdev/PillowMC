@@ -1,0 +1,94 @@
+diff --git a/src/main/java/net/minecraft/world/level/chunk/CarvingMask.java b/src/main/java/net/minecraft/world/level/chunk/CarvingMask.java
+index a5586ee..d5bdbb7 100644
+--- a/src/main/java/net/minecraft/world/level/chunk/CarvingMask.java
++++ b/src/main/java/net/minecraft/world/level/chunk/CarvingMask.java
+@@ -1,5 +1,6 @@
+ package net.minecraft.world.level.chunk;
+ 
++import java.util.Arrays;
+ import java.util.BitSet;
+ import java.util.stream.Stream;
+ import net.minecraft.core.BlockPos;
+@@ -8,14 +9,15 @@ import net.minecraft.world.level.ChunkPos;
+ public class CarvingMask {
+ 
+     private final int minY;
+-    private final BitSet mask;
+-    private CarvingMask.Mask additionalMask = (i, j, k) -> {
+-        return false;
+-    };
++    // PillowMC: flat long[] replaces java.util.BitSet, eliminating BitSet.checkInvariants/expandTo overhead
++    private long[] maskWords;
++    private int maxDirtyWord = -1;
++    private CarvingMask.Mask additionalMask;
+ 
+     public CarvingMask(int height, int minY) {
+         this.minY = minY;
+-        this.mask = new BitSet(256 * height);
++        int words = height > 0 ? ((256 * height + 63) >>> 6) : 1;
++        this.maskWords = new long[Math.max(1, words)];
+     }
+ 
+     public void setAdditionalMask(CarvingMask.Mask additionalMask) {
+@@ -24,7 +26,12 @@ public class CarvingMask {
+ 
+     public CarvingMask(long[] array, int minY) {
+         this.minY = minY;
+-        this.mask = BitSet.valueOf(array);
++        this.maskWords = array.length > 0 ? array.clone() : new long[1];
++        int last = array.length - 1;
++        while (last >= 0 && this.maskWords[last] == 0L) {
++            --last;
++        }
++        this.maxDirtyWord = last;
+     }
+ 
+     private int getIndex(int x, int y, int z) {
+@@ -32,15 +39,32 @@ public class CarvingMask {
+     }
+ 
+     public void set(int x, int y, int z) {
+-        this.mask.set(this.getIndex(x, y, z));
++        int bitIdx = this.getIndex(x, y, z);
++        int wordIdx = bitIdx >>> 6;
++        if (wordIdx >= this.maskWords.length) {
++            this.maskWords = Arrays.copyOf(this.maskWords, Math.max(wordIdx + 1, this.maskWords.length << 1));
++        }
++        this.maskWords[wordIdx] |= (1L << (bitIdx & 63));
++        if (wordIdx > this.maxDirtyWord) {
++            this.maxDirtyWord = wordIdx;
++        }
+     }
+ 
+     public boolean get(int x, int y, int z) {
+-        return this.additionalMask.test(x, y, z) || this.mask.get(this.getIndex(x, y, z));
++        CarvingMask.Mask extra = this.additionalMask;
++        if (extra != null && extra.test(x, y, z)) {
++            return true;
++        }
++        int bitIdx = this.getIndex(x, y, z);
++        int wordIdx = bitIdx >>> 6;
++        return wordIdx <= this.maxDirtyWord && (this.maskWords[wordIdx] & (1L << (bitIdx & 63))) != 0L;
+     }
+ 
+     public Stream<BlockPos> stream(ChunkPos pos) {
+-        return this.mask.stream().mapToObj((i) -> {
++        if (this.maxDirtyWord < 0) {
++            return Stream.empty();
++        }
++        return BitSet.valueOf(Arrays.copyOf(this.maskWords, this.maxDirtyWord + 1)).stream().mapToObj((i) -> {
+             int j = i & 15;
+             int k = i >> 4 & 15;
+             int l = i >> 8;
+@@ -50,7 +74,10 @@ public class CarvingMask {
+     }
+ 
+     public long[] toArray() {
+-        return this.mask.toLongArray();
++        if (this.maxDirtyWord < 0) {
++            return new long[0];
++        }
++        return Arrays.copyOf(this.maskWords, this.maxDirtyWord + 1);
+     }
+ 
+     public interface Mask {

@@ -78,7 +78,12 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
     private boolean cancel, limit;
     private World world;
 
-    private void record(int value) { trace = trace * 1000003 + value; }
+    private final StringBuilder recorded = new StringBuilder();
+    private void record(int value) {
+        trace = trace * 1000003 + value;
+        int line = StackWalker.getInstance().walk(frames -> frames.skip(1).findFirst().orElseThrow().getLineNumber());
+        recorded.append(line).append(' ').append(value).append('\n');
+    }
     private static void check(boolean ok, String detail) {
         if (!ok) throw new AssertionError(detail);
     }
@@ -105,6 +110,8 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
             Bukkit.getScheduler().runTaskLater(this, () -> waitForForcedChunks(waitedTicks + 1), 1L);
             return;
         }
+        // Fog color follows the time of day, and the servers need different numbers of ticks to get here.
+        world.setTime(6000L);
         Bukkit.getScheduler().runTaskLater(this, this::runChecks, 2L);
     }
 
@@ -1703,6 +1710,12 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
             check((physics > p && redstone > r) == listen, "listener state");
             getLogger().info("PULSES listen=" + listen + " count=" + repeats + " ns=" + nanos +
                     " bytes=" + bytes + " physics=" + (physics - p) + " redstone=" + (redstone - r));
+        }
+        try {
+            // Compare this file between servers to find where their traces differ.
+            java.nio.file.Files.writeString(java.nio.file.Path.of("trace.txt"), recorded);
+        } catch (java.io.IOException e) {
+            throw new java.io.UncheckedIOException(e);
         }
         getLogger().info("GAMEPLAY_OK trace=" + Long.toHexString(trace) + " physics=" + physics +
                 " redstone=" + redstone + " air=" + air);

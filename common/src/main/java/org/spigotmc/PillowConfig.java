@@ -298,9 +298,19 @@ public final class PillowConfig {
             if (java.nio.file.Files.isDirectory(target)) {
                 throw new IOException("Target configuration path is a directory: " + target);
             }
+            boolean exists = java.nio.file.Files.exists(target);
+            if (exists) {
+                target = target.toRealPath(); // replace the file a symbolic link points to, not the link
+            }
             String content = yaml.saveToString();
-            tmp = java.nio.file.Files.createTempFile(parent, target.getFileName().toString() + ".", ".tmp");
-            java.nio.file.Files.writeString(tmp, content, java.nio.charset.StandardCharsets.UTF_8);
+            // Not createTempFile, which makes files that only this user can read.
+            java.nio.file.Path created = target.resolveSibling(target.getFileName() + "." + java.util.UUID.randomUUID() + ".tmp");
+            tmp = created;
+            java.nio.file.Files.writeString(created, content, java.nio.charset.StandardCharsets.UTF_8,
+                    java.nio.file.StandardOpenOption.CREATE_NEW, java.nio.file.StandardOpenOption.WRITE);
+            if (exists) {
+                copyFilePermissions(target, created);
+            }
             replaceFileSafely(tmp, target, false);
             tmp = null;
             return true;
@@ -314,6 +324,28 @@ public final class PillowConfig {
                 } catch (IOException ignored) {
                 }
             }
+        }
+    }
+
+    /** Gives {@code to} the owner, group and permissions of {@code from}, as far as this user may. No-op on Windows. */
+    public static void copyFilePermissions(java.nio.file.Path from, java.nio.file.Path to) {
+        try {
+            var source = java.nio.file.Files.getFileAttributeView(from, java.nio.file.attribute.PosixFileAttributeView.class);
+            var target = java.nio.file.Files.getFileAttributeView(to, java.nio.file.attribute.PosixFileAttributeView.class);
+            if (source == null || target == null) {
+                return;
+            }
+            var wanted = source.readAttributes();
+            var actual = target.readAttributes();
+            try {
+                if (!wanted.group().equals(actual.group())) target.setGroup(wanted.group());
+                if (!wanted.owner().equals(actual.owner())) target.setOwner(wanted.owner());
+            } catch (IOException notPermitted) {
+                // Only root can change the owner.
+            }
+            target.setPermissions(wanted.permissions());
+        } catch (IOException | RuntimeException ex) {
+            log(Level.WARNING, "Could not copy the permissions of " + from, ex);
         }
     }
 

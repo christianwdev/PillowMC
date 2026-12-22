@@ -54,7 +54,7 @@ public final class VerifyAdaptiveDeflate {
                             try (var in = new DataInputStream(new ByteArrayInputStream(raw))) {
                                 var tag = NbtIo.read(in);
                                 if (tag.getIntOr("xPos", ~x) != x || tag.getIntOr("zPos", ~z) != z
-                                        || !"minecraft:full".equals(tag.getStringOr("Status", "")) || in.read() != -1) {
+                                        || !"minecraft:full".equals(tag.getString("status").orElseGet(() -> tag.getStringOr("Status", ""))) || in.read() != -1) {
                                     throw new AssertionError("Unexpected NBT at " + x + "," + z);
                                 }
                             }

@@ -291,6 +291,7 @@ const JDK25_FFM_TARGETS = new Set([
 const ERA_SPECIFIC_TARGETS = new Set([
   // 26.4 introduced 16x16x16 per-block biome upscaling via CachedChunkBiomeResolver (4x4x4 in <= 26.3)
   'net/minecraft/world/level/biome/CachedChunkBiomeResolver.java',
+  'net/minecraft/world/level/levelgen/densityfunction/op/upscale/UpscaleFunction.java',
 ]);
 const ERA_SPECIFIC_GROUPS = new Set([
   // 26.4 split terrain generation into NoiseColumn + native column-buffered NoiseChunk (in 26.3 that code lives in NoiseBasedChunkGenerator)

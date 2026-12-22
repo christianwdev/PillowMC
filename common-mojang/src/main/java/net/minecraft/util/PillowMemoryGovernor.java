@@ -74,6 +74,7 @@ public final class PillowMemoryGovernor {
     private static volatile boolean lastTickHadPlayers;
     private static volatile long lastPlayerSeenNanos;
     private static volatile boolean worldgenBurstRelaxed;
+    private static volatile boolean pregenActive;
     private static volatile long lastWorldgenEndNanos;
     private static long burstWindowStartNanos;
     private static int burstWindowCount;
@@ -561,7 +562,7 @@ public final class PillowMemoryGovernor {
         }
         final boolean largeHeap = Runtime.getRuntime().maxMemory() > 1024L * 1024L * 1024L;
         final boolean lowCoreHost = Runtime.getRuntime().availableProcessors() <= 4;
-        final boolean relaxForBurst = worldgenBurstRelaxed && (!largeHeap || (playersActive && lowCoreHost));
+        final boolean relaxForBurst = pregenActive || (worldgenBurstRelaxed && (!largeHeap || (playersActive && lowCoreHost)));
         final int targetMin;
         final int targetMax;
         if (relaxForBurst) {
@@ -678,24 +679,44 @@ public final class PillowMemoryGovernor {
      * PillowMC: immediately reclaims transient worldgen scratch and restores steady-state heap ratios
      * when a /pillow pregen job finishes and flushes, avoiding a 10+ second post-pregen RSS tail.
      */
+    /**
+     * Relaxes G1 heap-free ratios during an explicit {@code /pillow pregen} job so large-heap hosts
+     * do not thrash GC pauses while generating chunks at full speed; {@link #onPregenFinished()}
+     * immediately restores tight idle ratios and trims native arenas when the job finishes.
+     */
+    public static void onPregenStarted() {
+        if (!enabled) {
+            return;
+        }
+        synchronized (GC_LOCK) {
+            pregenActive = true;
+            if (READY_GC_APPLIED.get() && gcManaged) {
+                applyDesiredGcStateLocked(getHotSpotBean());
+            }
+        }
+    }
+
     public static void onPregenFinished() {
         IdleScratch.evictAll();
         if (!enabled || !READY_GC_APPLIED.get()) {
+            pregenActive = false;
             return;
         }
         boolean exited = false;
-        if (worldgenBurstRelaxed && ACTIVE_WORLDGEN.get() == 0) {
-            synchronized (GC_LOCK) {
-                if (worldgenBurstRelaxed && ACTIVE_WORLDGEN.get() == 0) {
-                    worldgenBurstRelaxed = false;
-                    if (ACTIVE_WORLDGEN.get() > 0) {
-                        worldgenBurstRelaxed = true;
-                    } else {
-                        applyDesiredGcStateLocked(getHotSpotBean());
-                        burstWindowCount = 0;
-                        exited = true;
-                    }
+        synchronized (GC_LOCK) {
+            boolean wasPregen = pregenActive;
+            pregenActive = false;
+            if (worldgenBurstRelaxed && ACTIVE_WORLDGEN.get() == 0) {
+                worldgenBurstRelaxed = false;
+                if (ACTIVE_WORLDGEN.get() > 0) {
+                    worldgenBurstRelaxed = true;
+                } else {
+                    burstWindowCount = 0;
+                    exited = true;
                 }
+            }
+            if (wasPregen || exited) {
+                applyDesiredGcStateLocked(getHotSpotBean());
             }
         }
         if ((exited || !worldgenBurstRelaxed) && nativeTrimAvailable && !playersActive) {

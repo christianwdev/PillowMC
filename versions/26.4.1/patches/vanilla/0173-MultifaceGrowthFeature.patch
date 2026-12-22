@@ -1,0 +1,142 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/feature/MultifaceGrowthFeature.java b/src/main/java/net/minecraft/world/level/levelgen/feature/MultifaceGrowthFeature.java
+index 99d908f..0235140 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/feature/MultifaceGrowthFeature.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/feature/MultifaceGrowthFeature.java
+@@ -47,9 +47,62 @@ public record MultifaceGrowthFeature(Block placeBlock, int searchRange, boolean
+         return MultifaceGrowthFeature.CODEC;
+     }
+ 
++    private static final class Scratch {
++        final Direction[] dirs = new Direction[6];
++        final Direction[] dirs2 = new Direction[6];
++        final BlockPos.MutableBlockPos searchPos = new BlockPos.MutableBlockPos();
++        final BlockPos.MutableBlockPos checkPos = new BlockPos.MutableBlockPos();
++    }
++
++    private static final net.minecraft.util.IdleScratch<Scratch> SCRATCH = new net.minecraft.util.IdleScratch<>(Scratch::new);
++
++    private int fillValidDirections(Direction[] out) {
++        int n = 0;
++        if (this.canPlaceOnCeiling) {
++            out[n++] = Direction.UP;
++        }
++        if (this.canPlaceOnFloor) {
++            out[n++] = Direction.DOWN;
++        }
++        if (this.canPlaceOnWall) {
++            out[n++] = Direction.NORTH;
++            out[n++] = Direction.EAST;
++            out[n++] = Direction.SOUTH;
++            out[n++] = Direction.WEST;
++        }
++        return n;
++    }
++
++    private int fillValidDirectionsExcept(Direction[] out, Direction excludeDirection) {
++        int n = 0;
++        if (this.canPlaceOnCeiling && excludeDirection != Direction.UP) {
++            out[n++] = Direction.UP;
++        }
++        if (this.canPlaceOnFloor && excludeDirection != Direction.DOWN) {
++            out[n++] = Direction.DOWN;
++        }
++        if (this.canPlaceOnWall) {
++            if (excludeDirection != Direction.NORTH) out[n++] = Direction.NORTH;
++            if (excludeDirection != Direction.EAST) out[n++] = Direction.EAST;
++            if (excludeDirection != Direction.SOUTH) out[n++] = Direction.SOUTH;
++            if (excludeDirection != Direction.WEST) out[n++] = Direction.WEST;
++        }
++        return n;
++    }
++
++    private static void shuffleDirections(Direction[] arr, int len, RandomSource random) {
++        for (int j = len; j > 1; --j) {
++            int k = random.nextInt(j);
++            Direction tmp = arr[j - 1];
++            arr[j - 1] = arr[k];
++            arr[k] = tmp;
++        }
++    }
++
+     @Override
+     public boolean place(WorldGenLevel level, ChunkGenerator chunkGenerator, RandomSource random, BlockPos origin) {
+-        if (!isAirOrWater(level.getBlockState(origin))) {
++        BlockState originState = level.getBlockState(origin);
++        if (!isAirOrWater(originState)) {
+             return false;
+         } else {
+             Block block = this.placeBlock;
+@@ -58,26 +111,32 @@ public record MultifaceGrowthFeature(Block placeBlock, int searchRange, boolean
+                 return false;
+             } else {
+                 MultifaceSpreadeableBlock multifacespreadeableblock = (MultifaceSpreadeableBlock) block;
+-                List list = this.getShuffledDirections(random);
++                Scratch sc = SCRATCH.get();
++                Direction[] dirs = sc.dirs;
++                int dirCount = this.fillValidDirections(dirs);
++                shuffleDirections(dirs, dirCount, random);
+ 
+-                if (this.placeGrowthIfPossible(multifacespreadeableblock, level, origin, level.getBlockState(origin), random, list)) {
++                if (this.placeGrowthIfPossibleFast(multifacespreadeableblock, level, origin, originState, random, dirs, dirCount, sc.checkPos)) {
+                     return true;
+                 } else {
+-                    BlockPos.MutableBlockPos blockpos_mutableblockpos = origin.mutable();
++                    BlockPos.MutableBlockPos searchPos = sc.searchPos;
++                    Direction[] dirs2 = sc.dirs2;
+ 
+-                    for (Direction direction : list) {
+-                        blockpos_mutableblockpos.set(origin);
+-                        List<Direction> list1 = this.getShuffledDirectionsExcept(random, direction.getOpposite());
++                    for (int d = 0; d < dirCount; ++d) {
++                        Direction direction = dirs[d];
++                        searchPos.set(origin);
++                        int dir2Count = this.fillValidDirectionsExcept(dirs2, direction.getOpposite());
++                        shuffleDirections(dirs2, dir2Count, random);
+ 
+                         for (int i = 0; i < this.searchRange; ++i) {
+-                            blockpos_mutableblockpos.setWithOffset(origin, direction);
+-                            BlockState blockstate = level.getBlockState(blockpos_mutableblockpos);
++                            searchPos.setWithOffset(origin, direction);
++                            BlockState blockstate = level.getBlockState(searchPos);
+ 
+                             if (!isAirOrWater(blockstate) && !blockstate.is(this.placeBlock)) {
+                                 break;
+                             }
+ 
+-                            if (this.placeGrowthIfPossible(multifacespreadeableblock, level, blockpos_mutableblockpos, blockstate, random, list1)) {
++                            if (this.placeGrowthIfPossibleFast(multifacespreadeableblock, level, searchPos, blockstate, random, dirs2, dir2Count, sc.checkPos)) {
+                                 return true;
+                             }
+                         }
+@@ -89,6 +148,31 @@ public record MultifaceGrowthFeature(Block placeBlock, int searchRange, boolean
+         }
+     }
+ 
++    private boolean placeGrowthIfPossibleFast(MultifaceSpreadeableBlock placerBlock, WorldGenLevel level, BlockPos pos, BlockState oldState, RandomSource random, Direction[] placementDirections, int dirCount, BlockPos.MutableBlockPos checkPos) {
++        for (int i = 0; i < dirCount; ++i) {
++            Direction direction = placementDirections[i];
++            BlockState blockstate1 = level.getBlockState(checkPos.setWithOffset(pos, direction));
++
++            if (blockstate1.is(this.canBePlacedOn)) {
++                BlockState blockstate2 = placerBlock.getStateForPlacement(oldState, level, pos, direction);
++
++                if (blockstate2 == null) {
++                    return false;
++                }
++
++                level.setBlockAndUpdate(pos, blockstate2);
++                level.getChunk(pos).markPosForPostProcessing(pos);
++                if (random.nextFloat() < this.chanceOfSpreading) {
++                    placerBlock.getSpreader().spreadFromFaceTowardRandomDirection(blockstate2, level, pos, direction, random, true);
++                }
++
++                return true;
++            }
++        }
++
++        return false;
++    }
++
+     public boolean placeGrowthIfPossible(MultifaceSpreadeableBlock placerBlock, WorldGenLevel level, BlockPos pos, BlockState oldState, RandomSource random, List<Direction> placementDirections) {
+         BlockPos.MutableBlockPos blockpos_mutableblockpos = pos.mutable();
+ 
