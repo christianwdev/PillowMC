@@ -358,7 +358,8 @@ public final class VerifyPendingWrites {
                 headGate.complete(null);
                 tailGate.complete(null);
             }
-            await(worker.synchronize(true));
+            // Syncs 651 region files, which takes far longer than the usual limit on a slow disk.
+            worker.synchronize(true).get(120, TimeUnit.SECONDS);
         }
         System.out.println("Interleaved 4-region batching, FIFO anti-starvation, sparse backlog cap, sync-failure propagation & error handling passed");
     }

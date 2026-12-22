@@ -104,6 +104,7 @@ public final class VerifyEntityPhysicsWave3 extends JavaPlugin {
         }
     }
 
+    // Every spawn passes randomizeData=false: a random chicken jockey would add an entity to the results.
     private void testHardCollidableIndex() {
         int bx = 100, by = 64, bz = 100;
         clearArea(bx - 4, by, bz - 4, bx + 56, by + 6, bz + 8);
@@ -112,7 +113,7 @@ public final class VerifyEntityPhysicsWave3 extends JavaPlugin {
         // Phase 1: 0 hard-collidable entities, 12 normal mobs
         Zombie[] zombies = new Zombie[12];
         for (int i = 0; i < zombies.length; i++) {
-            zombies[i] = (Zombie) world.spawnEntity(new Location(world, bx + 0.5 + (i % 4) * 0.6, by, bz + 0.5 + (i / 4) * 0.6), EntityType.ZOMBIE);
+            zombies[i] = (Zombie) world.spawnEntity(new Location(world, bx + 0.5 + (i % 4) * 0.6, by, bz + 0.5 + (i / 4) * 0.6), EntityType.ZOMBIE, false);
             zombies[i].setAdult();
             zombies[i].setAI(false);
             zombies[i].setSilent(true);
@@ -132,8 +133,8 @@ public final class VerifyEntityPhysicsWave3 extends JavaPlugin {
         hashInt(nmsLevel.getPushableEntities(z0, queryBox).size());
 
         // Phase 2: Spawn Boat + Shulker -> hard colliders must be detected!
-        Boat boat = (Boat) world.spawnEntity(new Location(world, bx + 2.5, by, bz + 1.5), EntityType.OAK_BOAT);
-        Shulker shulker = (Shulker) world.spawnEntity(new Location(world, bx + 4.5, by, bz + 1.5), EntityType.SHULKER);
+        Boat boat = (Boat) world.spawnEntity(new Location(world, bx + 2.5, by, bz + 1.5), EntityType.OAK_BOAT, false);
+        Shulker shulker = (Shulker) world.spawnEntity(new Location(world, bx + 4.5, by, bz + 1.5), EntityType.SHULKER, false);
         shulker.setAI(false);
 
         List<VoxelShape> withHard = nmsLevel.getEntityCollisions(z0, queryBox);
@@ -150,9 +151,9 @@ public final class VerifyEntityPhysicsWave3 extends JavaPlugin {
         hashVec3(z0.position());
 
         // Minecart overrides canCollideWith -> must collide with pushable mobs & other minecarts too, not only hard colliders!
-        Pig pushablePig = (Pig) world.spawnEntity(new Location(world, bx + 1.5, by, bz + 2.5), EntityType.PIG);
+        Pig pushablePig = (Pig) world.spawnEntity(new Location(world, bx + 1.5, by, bz + 2.5), EntityType.PIG, false);
         pushablePig.setAdult();
-        Minecart cart = (Minecart) world.spawnEntity(new Location(world, bx + 1.0, by, bz + 1.0), EntityType.MINECART);
+        Minecart cart = (Minecart) world.spawnEntity(new Location(world, bx + 1.0, by, bz + 1.0), EntityType.MINECART, false);
         Entity nmsCart = ((CraftEntity) cart).getHandle();
         List<VoxelShape> cartColliders = nmsLevel.getEntityCollisions(nmsCart, queryBox);
         if (cartColliders.size() < 14) {
@@ -211,7 +212,7 @@ public final class VerifyEntityPhysicsWave3 extends JavaPlugin {
         world.getBlockAt(bx + 1, by + 2, bz + 8).setType(Material.STONE, false);
         world.getBlockAt(bx + 34, by + 2, bz + 8).setType(Material.OAK_FENCE, false);
 
-        Zombie z = (Zombie) world.spawnEntity(new Location(world, bx + 1.5, by + 1.0, bz + 4.5), EntityType.ZOMBIE);
+        Zombie z = (Zombie) world.spawnEntity(new Location(world, bx + 1.5, by + 1.0, bz + 4.5), EntityType.ZOMBIE, false);
         z.setAdult();
         z.setAI(false);
         z.setSilent(true);
@@ -274,7 +275,7 @@ public final class VerifyEntityPhysicsWave3 extends JavaPlugin {
                 new AABB(bx + 2.2, by + 2.2, bz + 8.2, bx + 2.8, by + 2.8, bz + 8.8), nmsLevel, List.of()));
 
         // 7. Minecart collision context
-        Minecart cart = (Minecart) world.spawnEntity(new Location(world, bx + 1.5, by + 1.0, bz + 1.5), EntityType.MINECART);
+        Minecart cart = (Minecart) world.spawnEntity(new Location(world, bx + 1.5, by + 1.0, bz + 1.5), EntityType.MINECART, false);
         Entity nmsCart = ((CraftEntity) cart).getHandle();
         hashVec3(Entity.collideBoundingBox(nmsCart, new Vec3(0.0, -1.0, 0.0), nmsCart.getBoundingBox(), nmsLevel, List.of()));
 
@@ -310,7 +311,7 @@ public final class VerifyEntityPhysicsWave3 extends JavaPlugin {
         applyLast.setAccessible(true);
 
         // Corridor 1: fire -> no-op grass -> no-op carpet -> water (must ignite then extinguish!)
-        Pig pig1 = (Pig) world.spawnEntity(new Location(world, bx + 0.5, by, bz + 1.5), EntityType.PIG);
+        Pig pig1 = (Pig) world.spawnEntity(new Location(world, bx + 0.5, by, bz + 1.5), EntityType.PIG, false);
         pig1.setAdult();
         pig1.setAI(false);
         Entity nmsPig1 = ((CraftEntity) pig1).getHandle();
@@ -323,7 +324,7 @@ public final class VerifyEntityPhysicsWave3 extends JavaPlugin {
         }
 
         // Corridor 2: fire -> no-op grass -> no-op carpet (must stay on fire!)
-        Pig pig2 = (Pig) world.spawnEntity(new Location(world, bx + 0.5, by, bz + 4.5), EntityType.PIG);
+        Pig pig2 = (Pig) world.spawnEntity(new Location(world, bx + 0.5, by, bz + 4.5), EntityType.PIG, false);
         pig2.setAdult();
         pig2.setAI(false);
         Entity nmsPig2 = ((CraftEntity) pig2).getHandle();
@@ -338,7 +339,7 @@ public final class VerifyEntityPhysicsWave3 extends JavaPlugin {
         // Verify stepOn() on REDSTONE_ORE (sets LIT=true) and MAGMA_BLOCK (damages entity)
         BlockPos orePos = new BlockPos(bx + 8, by - 1, bz + 1);
         nmsLevel.setBlock(orePos, Blocks.REDSTONE_ORE.defaultBlockState(), 2);
-        Pig pig3 = (Pig) world.spawnEntity(new Location(world, bx + 8.5, by, bz + 1.5), EntityType.PIG);
+        Pig pig3 = (Pig) world.spawnEntity(new Location(world, bx + 8.5, by, bz + 1.5), EntityType.PIG, false);
         pig3.setAdult();
         pig3.setAI(false);
         Entity nmsPig3 = ((CraftEntity) pig3).getHandle();
@@ -354,7 +355,7 @@ public final class VerifyEntityPhysicsWave3 extends JavaPlugin {
 
         // Magma block stepOn damage
         world.getBlockAt(bx + 10, by - 1, bz + 1).setType(Material.MAGMA_BLOCK, false);
-        Pig pig4 = (Pig) world.spawnEntity(new Location(world, bx + 10.5, by, bz + 1.5), EntityType.PIG);
+        Pig pig4 = (Pig) world.spawnEntity(new Location(world, bx + 10.5, by, bz + 1.5), EntityType.PIG, false);
         pig4.setAdult();
         pig4.setAI(false);
         Entity nmsPig4 = ((CraftEntity) pig4).getHandle();
@@ -368,7 +369,7 @@ public final class VerifyEntityPhysicsWave3 extends JavaPlugin {
         }
 
         // Dual-slot Movement + applyEffectsFromBlocksForLastMovements() replay safety
-        Pig pig5 = (Pig) world.spawnEntity(new Location(world, bx + 0.5, by, bz + 7.5), EntityType.PIG);
+        Pig pig5 = (Pig) world.spawnEntity(new Location(world, bx + 0.5, by, bz + 7.5), EntityType.PIG, false);
         pig5.setAdult();
         pig5.setAI(false);
         Entity nmsPig5 = ((CraftEntity) pig5).getHandle();
@@ -452,19 +453,19 @@ public final class VerifyEntityPhysicsWave3 extends JavaPlugin {
             }
         }
 
-        Pig waterPig = (Pig) world.spawnEntity(new Location(world, bx + 3.5, by, bz + 1.5), EntityType.PIG);
+        Pig waterPig = (Pig) world.spawnEntity(new Location(world, bx + 3.5, by, bz + 1.5), EntityType.PIG, false);
         waterPig.setAdult();
         waterPig.setAI(false);
         Entity nmsWaterPig = ((CraftEntity) waterPig).getHandle();
 
-        Zombie fallZombie = (Zombie) world.spawnEntity(new Location(world, bx + 2.5, by + 0.5, bz + 5.5), EntityType.ZOMBIE);
+        Zombie fallZombie = (Zombie) world.spawnEntity(new Location(world, bx + 2.5, by + 0.5, bz + 5.5), EntityType.ZOMBIE, false);
         fallZombie.setAdult();
         fallZombie.setAI(false);
         fallZombie.setCanPickupItems(false);
         fallZombie.getEquipment().clear();
         Entity nmsFallZombie = ((CraftEntity) fallZombie).getHandle();
 
-        Pig lavaPig = (Pig) world.spawnEntity(new Location(world, bx + 7.5, by, bz + 6.5), EntityType.PIG);
+        Pig lavaPig = (Pig) world.spawnEntity(new Location(world, bx + 7.5, by, bz + 6.5), EntityType.PIG, false);
         lavaPig.setAdult();
         lavaPig.setAI(false);
         Entity nmsLavaPig = ((CraftEntity) lavaPig).getHandle();
