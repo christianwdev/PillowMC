@@ -68,9 +68,8 @@ export function Benchmarks() {
   }
   return (
     <section className="section" id="benchmarks">
-      <span className="eyebrow">Benchmarks</span>
-      <h2>Compare performance</h2>
-      <div className="panel">
+      <div className="heading">
+        <h2>Benchmarks</h2>
         <div className="row chart-controls">
           <HostPicker value={host} change={setHost} />
           <label className="metric-picker">
@@ -83,34 +82,36 @@ export function Benchmarks() {
               ))}
             </Select>
           </label>
-          <div role="tablist" aria-label="Metric">
-            {(Object.keys(metrics) as Metric[]).map((key, i) => (
-              <button
-                role="tab"
-                id={'tab-' + key}
-                aria-controls="chart"
-                key={key}
-                aria-selected={metric === key}
-                tabIndex={metric === key ? 0 : -1}
-                onClick={() => setMetric(key)}
-                onKeyDown={(e) => move(i, e.key)}
-              >
-                {metrics[key][0]}
-              </button>
-            ))}
-          </div>
+        </div>
+      </div>
+      <div className="explorer">
+        <div role="tablist" aria-label="Metric">
+          {(Object.keys(metrics) as Metric[]).map((key, i) => (
+            <button
+              role="tab"
+              id={'tab-' + key}
+              aria-controls="chart"
+              key={key}
+              aria-selected={metric === key}
+              tabIndex={metric === key ? 0 : -1}
+              onClick={() => setMetric(key)}
+              onKeyDown={(e) => move(i, e.key)}
+            >
+              {metrics[key][0]}
+            </button>
+          ))}
         </div>
         <div role="tabpanel" id="chart" aria-labelledby={'tab-' + metric} tabIndex={0}>
           {rows.length ? (
             <>
-              <div className="row">
+              <div className="row chart-title">
                 <h3>{caption}</h3>
-                <span className="pill">{metric === 'generation' ? '↑ Higher' : '↓ Lower'} is better</span>
+                <span className="direction">{metric === 'generation' ? '↑ Higher' : '↓ Lower'} is better</span>
               </div>
               <small>
                 Minecraft {chartVersion} · {isPi ? 'Raspberry Pi 4' : 'Ryzen 9 9900X'}
               </small>
-              <ul className="bars" aria-label={caption}>
+              <ul key={host + metric} className="bars" aria-label={caption}>
                 {rows.map(([label, n]) => (
                   <li key={label} className={label === 'pillow' ? 'highlight' : ''}>
                     <b>{names[label]}</b>
@@ -145,11 +146,11 @@ export function Benchmarks() {
               this test.
             </p>
           )}
-          <div className="row">
+          <div className="row sources">
             <Link to="/wiki/benchmarks#methodology">Test methodology →</Link>
             {poster && (
               <a download href={asset('pillowmc-' + poster + '.svg')}>
-                ↓ Download SVG poster
+                Download chart (SVG) ↓
               </a>
             )}
           </div>
@@ -159,23 +160,46 @@ export function Benchmarks() {
   )
 }
 
+// Keep the square readable at small radii and zoom out in powers of ten.
+function Coverage({ radius }: { radius: number }) {
+  const scale = Math.max(10, 10 ** Math.ceil(Math.log10(radius || 1)))
+  const extent = (radius / scale) * 94
+  return (
+    <svg className="coverage" viewBox="0 0 252 240" role="img"
+      aria-label={`Square from −${radius} to +${radius} blocks on both axes, centered on 0, 0`}>
+      <defs>
+        <pattern id="grid" width="9.4" height="9.4" x="126" y="105" patternUnits="userSpaceOnUse">
+          <path d="M0 9.4V0H9.4" fill="none" stroke="currentColor" strokeWidth="0.8" opacity=".42" />
+        </pattern>
+      </defs>
+      <rect x="32" y="11" width="188" height="188" fill="url(#grid)" stroke="currentColor" strokeOpacity=".4" />
+      <path d="M24 105H228M126 3V207" stroke="currentColor" strokeDasharray="3 3" opacity=".65" />
+      <g className="area">
+        <rect x={126 - extent} y={105 - extent} width={extent * 2} height={extent * 2}
+          fill="currentColor" fillOpacity=".14" stroke="currentColor" strokeWidth="1.5" />
+        <path d={`M126 105h${extent}m0 -4v8`} stroke="currentColor" strokeWidth="2" />
+        <circle cx="126" cy="105" r="3.5" fill="currentColor" />
+      </g>
+      <text x="126" y="95">0, 0</text>
+      <text x="126" y="227">{(scale / 10).toLocaleString('en-US')} {scale === 10 ? 'block' : 'blocks'} per grid step</text>
+    </svg>
+  )
+}
+
 export function Estimator() {
   const [host, setHost] = useState<Host>('ryzen')
   const [version, select] = useState(data.versions[0].minecraft)
   const [radius, setRadius] = useState('5000')
   const measured = host === 'ryzen' ? measuredVersions.find((v) => v.minecraft === version)?.cps : null
   const rate = measured ?? data[host].generation.pillow
+  const tested = measured ? version : host === 'pi4' ? data.legacyReference : data.reference
   const result = estimate(radius === '' ? NaN : Number(radius), rate)
   return (
     <section className="section" id="estimate">
-      <span className="eyebrow">Pregen time estimator</span>
-      <h2>Plan your world</h2>
-      <p>
-        Generate the land around spawn before friends join. The radius is the number of blocks from the center
-        to each edge of the square.
-      </p>
-      <div className="panel">
-        <div className="three">
+      <h2>Pregeneration time</h2>
+      <p>How long will it take to generate a square of terrain around 0, 0?</p>
+      <div className="planner">
+        <div className="parameters">
           <HostPicker value={host} change={setHost} />
           <label>
             Minecraft version
@@ -194,37 +218,29 @@ export function Estimator() {
               required
               value={radius}
               aria-invalid={!result}
+              aria-describedby="radius-hint"
               onChange={(e) => setRadius(e.target.value)}
             />
           </label>
+          <small id="radius-hint">Distance from the center to each edge.</small>
         </div>
         {result ? (
           <>
-            <div className="estimate row" aria-live="polite">
-              <div>
-                <small>Chunks including both edges</small>
-                <h3>{result.chunks.toLocaleString('en-US')}</h3>
-              </div>
-              <div>
+            <Coverage radius={Number(radius)} />
+            <div className="estimate">
+              <div aria-live="polite" aria-atomic="true">
                 <small>Estimated time</small>
-                <h3>{result.time}</h3>
+                <strong>{result.time}</strong>
+                <p>{result.chunks.toLocaleString('en-US')} chunks at {rate.toLocaleString('en-US')} chunks/s</p>
               </div>
-              <div>
-                <small>Chunks per second</small>
-                <h3>{rate.toLocaleString('en-US', { minimumFractionDigits: 1 })}</h3>
-              </div>
+              <small>
+                Based on Minecraft {tested} on {host === 'ryzen' ? 'a Ryzen 9 9900X' : 'a Raspberry Pi 4'}.
+                {tested !== version && ` No matching test for ${version}.`}
+              </small>
+              <CopyBlock key={result.command} label="Copy command" compact>
+                {result.command}
+              </CopyBlock>
             </div>
-            <small>
-              Measured on Minecraft {measured ? version : data.reference} with{' '}
-              {host === 'ryzen' ? 'a Ryzen 9 9900X' : 'a Raspberry Pi 4'}.
-              {!measured &&
-                version !== data.reference &&
-                ' Used as a guide because this version has no matching test yet.'}{' '}
-              Actual times vary.
-            </small>
-            <CopyBlock key={result.command} label="Copy command">
-              {result.command}
-            </CopyBlock>
           </>
         ) : (
           <p role="alert">Enter a whole number from 0 to 100,000.</p>

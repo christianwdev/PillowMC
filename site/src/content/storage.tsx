@@ -156,6 +156,26 @@ export default {
       ),
     },
     {
+      id: 'damaged-chunks',
+      title: 'Damaged chunks and backups',
+      body: (
+        <>
+          <p>
+            <em>Applies to the v26.4.1-rc2 generation of builds and newer.</em>
+          </p>
+          <p>
+            If PillowMC cannot read a chunk, it copies the original region file next to itself as{' '}
+            <code>r.X.Z.mca.corrupt-&lt;time&gt;</code> before anything replaces that chunk. The console logs the
+            file name. Keep the copy if you want to try a repair tool or restore the area from a backup.
+          </p>
+          <p>
+            If the copy cannot be written, for example because the disk is full, the server stops instead of
+            overwriting the damaged chunk. Free some space or fix the folder permissions, then start it again.
+          </p>
+        </>
+      ),
+    },
+    {
       id: 'palette-compaction',
       title: 'Palette & Disk Savings on Save',
       body: (

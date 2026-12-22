@@ -32,8 +32,8 @@ export default {
             online, defers DataFixerUpper until legacy NBT is encountered, initializes block-state caches in
             parallel, and automatically enables <code>-XX:+UseCompactObjectHeaders</code>,{' '}
             <code>-XX:+UseStringDeduplication</code>, bundled native <code>libdeflate v1.27</code>, and
-            hash-fingerprinted JDK 25 Auto-AOT across <strong>Linux, macOS, and Windows</strong> (in-place
-            POSIX <code>execve()</code> on Linux/macOS; managed launcher on Windows). On <code>1.21.11</code>{' '}
+            hash-fingerprinted JDK 25 Auto-AOT on <strong>Linux and macOS</strong> (in-place POSIX{' '}
+            <code>execve()</code>; opt-in on Windows, see below). On <code>1.21.11</code>{' '}
             running Java 21, JDK 25-only flags are skipped automatically.
           </p>
           <p>
@@ -45,7 +45,7 @@ export default {
           </p>
           <CopyBlock>
             {
-              '# Linux / macOS / Windows / Raspberry Pi (AutoRAM + CompactHeaders + Auto-AOT + libdeflate automatic)\njava -Xmx4G -jar pillowmc-26.4.1.jar --nogui'
+              '# Linux / macOS / Windows / Raspberry Pi (AutoRAM + libdeflate automatic; CompactHeaders + Auto-AOT on Linux / macOS)\njava -Xmx4G -jar pillowmc-26.4.1.jar --nogui'
             }
           </CopyBlock>
           <p>
@@ -121,11 +121,16 @@ export default {
       body: (
         <>
           <p>
-            On <strong>Linux, macOS, and Windows</strong> (JDK 25+), PillowMC trains and loads a
+            On <strong>Linux and macOS</strong> (JDK 25+), PillowMC trains and loads a
             hash-fingerprinted JDK 25 AOT cache (<code>bundler/pillow-&lt;hash&gt;.aot</code>){' '}
             <strong>automatically</strong>—no wrapper script required (cutting desktop boot to{' '}
             <strong>0.78 s</strong> and Raspberry Pi 4 saved-world boot from 51.50 s down to{' '}
             <strong>0.97 s</strong>). Stale caches are cleaned up automatically on JAR or flag updates.
+          </p>
+          <p>
+            On Windows this is off by default because it needs a second JVM. Enable it with{' '}
+            <code>-Dpillowmc.windowsReexec=true</code> if you have memory for two heaps, and stop the server with
+            the <code>stop</code> command: killing the parent process leaves the server running.
           </p>
           <p>
             If you prefer to pre-train an explicit <code>pillow.aot</code> outside your live world:

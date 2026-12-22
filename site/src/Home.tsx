@@ -1,5 +1,6 @@
 import { Link } from 'react-router'
-import { articles, asset } from './content'
+import { asset } from './content'
+import { WikiNav } from './Wiki'
 import { Benchmarks, Estimator } from './Benchmarks'
 import { Downloads } from './Downloads'
 import { BenchmarkConsole } from './BenchmarkConsole'
@@ -16,52 +17,30 @@ const quickStart = launchCommand({
 })
 
 const features = [
-  [
-    'block',
-    'Explore sooner',
-    'New terrain loads faster as you travel, so you spend less time waiting for the world to catch up.',
-  ],
-  [
-    'memory',
-    'Use less memory',
-    'When the last player leaves, PillowMC gives spare memory back to your computer.',
-  ],
-  [
-    'hopper',
-    'Keep your builds',
-    'Bring your Spigot worlds, Bukkit plugins, and redstone farms. Friends can join with a regular Minecraft client.',
-  ],
-]
-const guides = [
-  'Install or migrate a server',
-  'Adjust pillow.yml settings',
-  'Manage your server in game',
-  'Tune Java and small hosts',
-  'Save space on disk',
-  'See how we tested',
-  'Build from source and use the API',
+  ['block', 'Terrain', 'Generate chunks as players explore, or prepare the area around spawn before opening the server.', '/#estimate'],
+  ['memory', 'Memory', 'PillowMC releases spare memory when the last player disconnects.', '/wiki/tuning#raspberry-pi'],
+  ['hopper', 'Compatibility', 'Keep your Bukkit plugins and redstone builds. Players can join with a regular Minecraft client.', '/wiki#migration'],
 ]
 
 export function Home() {
   return (
     <div className="wrap home">
       <div className="hero">
+        <div className="night-sky" aria-hidden="true" />
         <div className="intro">
           <a className="compat" href="#downloads">
             <span className="compat-dot" aria-hidden="true" />
             <span>
               Minecraft {data.versions.at(-1)?.minecraft} – {latest}
             </span>
-            <span className="compat-sep" aria-hidden="true" />
-            <span className="compat-note">Drop-in Spigot fork</span>
           </a>
           <h1>
             Pillow<span>MC</span>
           </h1>
           <p className="pitch">A faster, lighter Minecraft server.</p>
           <p>
-            Swap your Spigot JAR and keep your worlds, plugins, and redstone builds. Start faster, explore new
-            terrain sooner, and use less memory.
+            A drop-in Spigot fork that loads chunks faster and uses less memory. Keep your worlds, plugins,
+            and redstone builds.
           </p>
           <div className="actions">
             <a className="button primary" href="#downloads">
@@ -81,25 +60,37 @@ export function Home() {
               {`Download ${latest}`}
             </a>
             <a className="button" href="#benchmarks">
+              <svg width="19" height="19" viewBox="0 0 20 20" fill="none" stroke="currentColor"
+                strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+                <path d="M4 16v-5m6 5V4m6 12V8" />
+              </svg>
               See benchmarks
             </a>
-            <Link className="inline" to="/wiki">
-              Read the Wiki →
-            </Link>
           </div>
-          <CopyBlock>{quickStart}</CopyBlock>
+          <CopyBlock compact label="Copy launch command">{quickStart}</CopyBlock>
         </div>
-        <BenchmarkConsole />
+        <picture className="terrain">
+          <source media="(prefers-reduced-motion: no-preference)" srcSet={asset('terrain.svg#generate')} />
+          <img src={asset('terrain.svg')} alt="" width="462" height="278" fetchPriority="high" />
+        </picture>
       </div>
-      <section id="why">
-        <h2>Why PillowMC?</h2>
-        <div className="three">
-          {features.map(([icon, title, body]) => (
-            <div key={icon} className="feature">
-              <img width="48" height="48" alt="" src={asset(icon + '.svg')} />
-              <h3>{title}</h3>
-              <p>{body}</p>
-            </div>
+      <BenchmarkConsole />
+      <section id="why" className="section split">
+        <div>
+          <h2>Why PillowMC?</h2>
+          <p>Already running Spigot? Back up the server, swap the JAR, and leave your worlds and plugins where they are.</p>
+          <Link className="inline" to="/wiki#migration">Migration checklist →</Link>
+        </div>
+        <div className="features">
+          {features.map(([icon, title, body, path]) => (
+            <Link key={icon} to={path}>
+              <span className={`feature-icon ${icon}`} aria-hidden="true" />
+              <div>
+                <h3>{title}</h3>
+                <p>{body}</p>
+              </div>
+              <span aria-hidden="true">→</span>
+            </Link>
           ))}
         </div>
       </section>
@@ -107,19 +98,7 @@ export function Home() {
       <Benchmarks />
       <Estimator />
       <section className="section" id="wiki-hub">
-        <span className="eyebrow">PillowMC Wiki</span>
-        <h2>Server guides</h2>
-        <div className="guides">
-          {articles.map((page, i) => (
-            <Link key={page.path} to={page.path}>
-              <div>
-                {page.label}
-                <small>{guides[i]}</small>
-              </div>
-              <span>→</span>
-            </Link>
-          ))}
-        </div>
+        <WikiNav directory />
       </section>
     </div>
   )

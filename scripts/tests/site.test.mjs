@@ -113,6 +113,9 @@ test('Release snapshots merge by tag, preserving other versions, ignoring untrus
   release.body = '<script>untrusted()</script>';
   const fresh = releaseCatalog(catalog,[release,release,null,...catalog.published]);
   assert.equal(fresh.versions[0].builds[0].tag,next);
+  assert.equal(downloads.recommendedBuild(fresh.versions[0].builds).tag,original);
+  assert.equal(downloads.recommendedBuild([fresh.versions[0].builds[0]]).tag,next);
+  assert.equal(downloads.recommendedBuild([]),undefined);
   assert.equal(fresh.versions[0].builds.length,local.versions[0].builds.length+1);
   assert.deepEqual(fresh.versions.slice(1),local.versions.slice(1));
   assert.doesNotMatch(JSON.stringify(fresh),/untrusted/);
@@ -789,7 +792,8 @@ test('Both static targets build directly from the repository root', () => {
     execFileSync(process.execPath, ['scripts/build-pages.mjs', ...args], {stdio:'pipe'});
   }
   for (const [dir,base] of targets) {
-    for (const file of ['_headers','_redirects','robots.txt','sitemap.xml','pillow.svg','terrain.svg'])
+    for (const file of ['_headers','_redirects','robots.txt','sitemap.xml','pillow.svg','terrain.svg',
+      'horizon.svg','starlight.svg'])
       assert.ok(existsSync(dir + '/' + file), file);
     assert.equal(readdirSync(dir + '/fonts').filter(f => f.endsWith('.woff2')).length, 5);
     assert.equal(readdirSync(dir + '/fonts').filter(f => f.endsWith('-LICENSE.txt')).length, 3);
@@ -866,6 +870,20 @@ test('Homepage sections, release order, one benchmark explorer and default estim
     const visible = html.replace(/<[^>]+>/g,'');
     assert.doesNotMatch(visible,/\b(Round M|Wave|scalar|vector|FFM|C2|tiered|deflate|libdeflate|PSS|RSS|G1GC|SerialGC|M21)\b/i);
     assert.ok(visible.includes('26.4.126.426.326.226.1.21.21.11'));
+  }
+});
+
+test('Each supported version has the right Java requirement and setup commands copy individually', () => {
+  for (const [dir] of targets) {
+    const wiki = page(dir, '/wiki');
+    const requirements = wiki.match(/<table class="requirements">([\s\S]*?)<\/table>/)[1];
+    const pairs = [...requirements.matchAll(/<td data-label="Minecraft">([^<]+)<\/td><td data-label="Java">([^<]+)<\/td>/g)]
+      .flatMap(([, versions, java]) => versions.split(', ').map(version => [version, java]));
+    assert.deepEqual(pairs.sort(), catalog.versions.map(v => [v.minecraft, v.java]).sort());
+    const commands = [...wiki.matchAll(/<pre><code>(java [^<]+)<\/code><\/pre>/g)].map(match => match[1]);
+    assert.equal(commands.length, 3);
+    for (const command of commands) assert.match(command, /^java [^\n]+ -jar [^ ]+\.jar --nogui$/);
+    assert.match(page(dir), /id="wiki-hub"[^]*?type="search"/);
   }
 });
 

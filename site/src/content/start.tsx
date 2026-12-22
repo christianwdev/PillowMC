@@ -1,53 +1,60 @@
 import type { Article } from './types'
 import { CopyBlock } from '../CopyBlock'
 import { Link } from 'react-router'
+import { catalog } from '../catalog'
+
+const requirements = new Map<string, string[]>()
+for (const { java, minecraft } of catalog.versions) {
+  if (!requirements.has(java)) requirements.set(java, [])
+  requirements.get(java)!.push(minecraft)
+}
 
 export default {
   path: '/wiki',
   label: 'Getting started',
-  title: 'Getting Started',
+  title: 'Getting started',
   description:
     'Get started with PillowMC for Minecraft 26.4.1 through 26.1.2 and 1.21.11, including requirements, safe Spigot migration checklist, first-boot setup, and documentation index.',
   intro: (
     <p className="lead">
-      Replace Stock Spigot with PillowMC in under five minutes. Keep your worlds, <code>spigot.yml</code>, and
-      Bukkit plugins.
+      Start a new server below, or follow the <Link to="/wiki#migration">migration checklist</Link> to
+      keep your existing Spigot worlds, settings, and Bukkit plugins.
     </p>
   ),
   sections: [
     {
       id: 'requirements',
-      title: 'Requirements & Supported Versions',
+      title: 'Server requirements',
       body: (
         <>
-          <ul>
-            <li>
-              <strong>
-                Minecraft <code>26.4.1</code> (default), <code>26.3</code>, <code>26.2</code>,{' '}
-                <code>26.1.2</code>:
-              </strong>{' '}
-              <strong>Java 25 or newer</strong> (Adoptium Temurin 25 JDK/JRE recommended on Linux, Windows,
-              macOS, and ARM64 Raspberry Pi).
-            </li>
-            <li>
-              <strong>
-                Minecraft <code>1.21.11</code>:
-              </strong>{' '}
-              <strong>Java 21 or newer</strong> (automatically guards Java 25-only JVM flags when booting on
-              JDK 21).
-            </li>
-            <li>
-              <strong>Memory:</strong> <code>512 MiB</code> minimum heap for small / Raspberry Pi hosts,{' '}
-              <code>2–4 GiB</code> for typical friend servers, <code>4–8 GiB</code> for busy plugin survival
-              servers.
-            </li>
-          </ul>
+          <table className="requirements">
+            <thead>
+              <tr><th>Minecraft</th><th>Java</th></tr>
+            </thead>
+            <tbody>
+              {Array.from(requirements, ([java, versions]) => (
+                <tr key={java}>
+                  <td data-label="Minecraft">{versions.join(', ')}</td>
+                  <td data-label="Java">{java}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <p>
+            We recommend Temurin 25 on Linux, Windows, macOS, and ARM64 Raspberry Pi.
+            PillowMC skips Java 25 flags when running on Java 21.
+          </p>
+          <p>
+            Start with <strong>2–4 GiB</strong> of heap for a server with friends, or <strong>4–8 GiB</strong> for a
+            busy survival server with plugins. Small hosts can run with as little as{' '}
+            <Link to="/wiki/tuning#raspberry-pi">512 MiB</Link>.
+          </p>
         </>
       ),
     },
     {
       id: 'quick-start',
-      title: 'Quick Start',
+      title: 'Quick start',
       body: (
         <>
           <ol>
@@ -64,11 +71,14 @@ export default {
               Choose the command for your platform. Omit <code>-Xms</code> so AutoRAM can shrink the idle
               heap. On Linux and macOS, JDK 25+ enables compact headers, string deduplication, and AOT caching
               automatically.
-              <CopyBlock>
-                {
-                  '# Linux / macOS / Raspberry Pi (zero extra flags needed)\njava -Xmx4G -jar pillowmc-26.4.1.jar --nogui\n\n# Windows on Java 25+ (optional explicit compact headers)\njava -XX:+UseCompactObjectHeaders -Xmx4G -jar pillowmc-26.4.1.jar --nogui\n\n# Minecraft 1.21.11 on Java 21\njava -Xmx4G -jar pillowmc-1.21.11.jar --nogui'
-                }
+              <small>Linux, macOS or Raspberry Pi</small>
+              <CopyBlock label="Copy Unix command" compact>java -Xmx4G -jar pillowmc-26.4.1.jar --nogui</CopyBlock>
+              <small>Windows with Java 25+ and optional compact headers</small>
+              <CopyBlock label="Copy Windows command" compact>
+                java -XX:+UseCompactObjectHeaders -Xmx4G -jar pillowmc-26.4.1.jar --nogui
               </CopyBlock>
+              <small>Minecraft 1.21.11 on Java 21</small>
+              <CopyBlock label="Copy Java 21 command" compact>java -Xmx4G -jar pillowmc-1.21.11.jar --nogui</CopyBlock>
             </li>
             <li>
               Accept <code>eula.txt</code> if this is a brand-new server folder, then start again.
@@ -84,32 +94,30 @@ export default {
     },
     {
       id: 'migration',
-      title: 'Migrating from Stock Spigot',
+      title: 'Moving from Spigot',
       body: (
         <>
           <div className="wiki-callout">
             <b>Always back up first</b>
             <p>
-              PillowMC is designed for 100% world and plugin compatibility, but you should always back up your
-              world folders and plugin databases before upgrading any server JAR.
+              Save a copy of your worlds and plugin databases before you replace the server JAR.
             </p>
           </div>
           <ol>
             <li>
-              For this 26.4.1 example, stop your Stock Spigot server cleanly with <code>stop</code>.
+              Stop your Spigot server with <code>stop</code>.
             </li>
             <li>
               Copy your entire server folder (<code>world/</code>, <code>world_nether/</code>,{' '}
               <code>world_the_end/</code>, <code>plugins/</code>, configs) to a backup location.
             </li>
             <li>
-              Replace your Spigot JAR with <code>pillowmc-26.4.1.jar</code>. Keep your existing{' '}
+              Replace the Spigot JAR with the PillowMC JAR for the same Minecraft version. Keep your existing{' '}
               <code>server.properties</code>, <code>bukkit.yml</code>, <code>spigot.yml</code>, and{' '}
               <code>plugins/</code> folder untouched.
             </li>
             <li>
-              Start the server. PillowMC automatically generates <code>pillow.yml</code> (v2) with strict
-              Vanilla/Spigot parity defaults.
+              Start the server. PillowMC creates <code>pillow.yml</code> (v2) alongside your existing configuration.
             </li>
             <li>
               Run <code>/pillow doctor</code> and <code>/pillow status</code> to verify tick times and plugin
@@ -126,7 +134,7 @@ export default {
         <>
           <ul>
             <li>
-              <Link to="/wiki/configuration">Configuration (pillow.yml)</Link> — inspect all 16 settings, live
+              <Link to="/wiki/configuration">Configuration (pillow.yml)</Link> — inspect settings, live
               hot-reload rules, and <code>-Dpillowmc.*</code> overrides.
             </li>
             <li>

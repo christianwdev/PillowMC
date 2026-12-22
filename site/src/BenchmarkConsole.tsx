@@ -1,5 +1,4 @@
 import { useState } from 'react'
-import { asset } from './content'
 import data from './data/benchmarks.json'
 
 const modes = ['Worldgen & Boot', 'Memory & Startup', 'Raspberry Pi 4']
@@ -84,6 +83,13 @@ function readings(mode: number, selected?: Run): Reading[] {
   ]
 }
 
+const icons = [
+  'M12 2 2 7v10l10 5 10-5V7L12 2ZM2 7l10 5 10-5M12 12v10',
+  'M9 2h6m-3 0v3m7 2 2-2M12 9v4l3 2m5-1a8 8 0 1 1-16 0 8 8 0 1 1 16 0Z',
+  'M14 2 4 14h7l-1 8 10-12h-7l1-8Z',
+]
+const memoryIcon = 'M3 6h18v11H3zM6 17v3m4-3v3m4-3v3m4-3v3M7 10v3m5-3v3m5-3v3'
+
 export function BenchmarkConsole() {
   const [mode, setMode] = useState(0)
   const [selected, select] = useState(runs[0])
@@ -91,41 +97,43 @@ export function BenchmarkConsole() {
   return (
     <div className="console" role="group" aria-label="Benchmark console">
       <div className="titlebar">
-        <span className="dots" aria-hidden="true" />
-        <span>pillowmc / benchmark</span>
-        <span className="verified">Verified</span>
-      </div>
-      <div className="plot">
-        <svg className="sky" viewBox="0 0 560 300" fill="currentColor" aria-hidden="true">
-          <path d="M42 91h11v-8h13v-8h19v7h9v9h14v7H42zM432 70h10v-6h13v-7h14v6h10v7h12v6h-59z" />
-          <path
-            className="stars"
-            d="M135 47h4v5h5v4h-5v5h-4v-5h-5v-4h5zM495 139h4v4h4v4h-4v4h-4v-4h-4v-4h4zM54 158h4v4h-4zM381 33h4v4h-4zM407 108h4v4h-4zM108 120h4v4h-4z"
-          />
-        </svg>
-        <img src={asset('terrain.svg')} width="462" height="278" alt="" />
-        <div className="plot-caption">
-          <span>MC {version}</span>
-          <span>{mode === 2 ? 'Raspberry Pi 4' : 'Ryzen 9 9900X'}</span>
+        <h2>
+          <svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M2 12h5l3-9 4 18 3-9h5" />
+          </svg>
+          Benchmark console
+        </h2>
+        <div className="modes" role="group" aria-label="Benchmark summary">
+          {modes.map((name, i) => (
+            <button key={name} aria-pressed={mode === i} onClick={() => setMode(i)}>
+              {name}
+            </button>
+          ))}
         </div>
+      </div>
+      <div className="instruments">
+        <dl className="readings" aria-live="polite" aria-atomic="true">
+          {readings(mode, selected).map(([label, value, unit], i) => (
+            <div key={label}>
+              <dt>
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                  strokeWidth="1.8" strokeLinejoin="round" strokeLinecap="round" aria-hidden="true">
+                  <path d={unit === 'MiB' ? memoryIcon : unit === '%' ? 'M4 6l8 8 8-8M4 12l8 8 8-8' : icons[i]} />
+                </svg>
+                {label}
+              </dt>
+              <dd>
+                {value} <span>{unit}</span>
+              </dd>
+            </div>
+          ))}
+        </dl>
         {mode === 0 && selected && <SpeedPlot selected={selected} onSelect={select} />}
       </div>
-      <dl className="readings" aria-live="polite" aria-atomic="true">
-        {readings(mode, selected).map(([label, value, unit]) => (
-          <div key={label}>
-            <dt>{label}</dt>
-            <dd>
-              {value} <span>{unit}</span>
-            </dd>
-          </div>
-        ))}
-      </dl>
-      <div className="modes" role="group" aria-label="Benchmark summary">
-        {modes.map((name, i) => (
-          <button key={name} aria-pressed={mode === i} onClick={() => setMode(i)}>
-            {name}
-          </button>
-        ))}
+      <div className="console-footer">
+        <span>MC {version} · {mode === 2 ? 'Raspberry Pi 4' : 'Ryzen 9 9900X'}</span>
+        <a href="#benchmarks">Full benchmarks →</a>
       </div>
     </div>
   )

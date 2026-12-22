@@ -6,7 +6,7 @@ export default {
   label: 'Configuration',
   title: 'Configuration (pillow.yml)',
   description:
-    'Complete reference for all 16 pillow.yml v2 settings, defaults, live hot-reloading, atomic saves, and -Dpillowmc.* JVM overrides.',
+    'Reference for pillow.yml v2 settings, defaults, live hot-reloading, atomic saves, and -Dpillowmc.* JVM overrides.',
   intro: (
     <p className="lead">
       PillowMC automatically creates <code>pillow.yml</code> (schema v2) next to <code>spigot.yml</code>.
@@ -53,7 +53,7 @@ export default {
     },
     {
       id: 'all-settings',
-      title: 'Complete Settings Reference (16 Keys)',
+      title: 'Settings reference',
       body: (
         <>
           <div className="table-wrap">

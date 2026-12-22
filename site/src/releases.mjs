@@ -59,11 +59,16 @@ export function publishedBuilds(releases, repo, version) {
   return rows
 }
 
+// A newer pre-release must not replace the last Stable build as the main download.
+export function recommendedBuild(builds) {
+  return builds.find((build) => !build.prerelease) ?? builds[0]
+}
+
 export function latestBuildsByVersion(releases, repo, versions) {
   const latest = {}
   for (const version of versions) {
-    const [first] = publishedBuilds(releases || [], repo, version)
-    if (first) latest[version.minecraft] = first
+    const build = recommendedBuild(publishedBuilds(releases || [], repo, version))
+    if (build) latest[version.minecraft] = build
   }
   return latest
 }
