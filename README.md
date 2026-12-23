@@ -107,18 +107,20 @@ Explore interactive charts and standalone posters on the [PillowMC homepage](htt
 
 ### All 6 Active Versions — World Generation Shootout (Ryzen 9 9900X)
 
-Measured apples-to-apples on AMD Ryzen 9 9900X (12C/24T, Ubuntu 24.04, `-Xms6G -Xmx6G`, seed `114862964781274189`, `sync-chunk-writes=false`, zero user tuning flags; raw report in [all5_ryzen_9900x.json](benchmarks/results/all5_ryzen_9900x.json)) generating **99,331 chunks per version** (`r=1024` warm-up + `r=2048` 66,049-chunk sustained run + `r=1024` 16,641-chunk follow-up) with 100% Vanilla & Spigot parity verified and **0 server errors**:
+Published rc3 builds on an AMD Ryzen 9 9900X (12C/24T, 65 W eco mode, Ubuntu 24.04, `-Xms6G -Xmx6G`, seed `114862964781274189`, `sync-chunk-writes=false`, zero user tuning flags; raw report in [all5_ryzen_9900x.json](benchmarks/results/all5_ryzen_9900x.json)). Each launch generates **99,331 chunks** in a fresh world: an `r=1024` warm-up, then the 66,049-chunk and 16,641-chunk runs below. Every figure is the median of three passes.
 
-| Minecraft | Java | Boot (`Done`) | `r=2048` (66,049 chunks) | `r=1024` (16,641 chunks) | World Disk (99,331 ch) |
-| --- | --- | ---: | ---: | ---: | ---: |
-| **`26.4.1`** *(default)* | JDK 25 | **1.06 s** | **15.52 s (4,255.8 ch/s)** | **3.93 s (4,234.5 ch/s)** | 1,145.5 MiB |
-| **`26.4`** | JDK 25 | **1.09 s** | **15.27 s (4,326.5 ch/s)** | **3.80 s (4,384.0 ch/s)** | 1,145.5 MiB |
-| **`26.3`** | JDK 25 | **1.19 s** | **18.52 s (3,567.1 ch/s)** | **4.46 s (3,730.9 ch/s)** | 1,045.1 MiB |
-| **`26.2`** | JDK 25 | **1.49 s** | **36.79 s (1,795.5 ch/s)** | **9.11 s (1,826.4 ch/s)** | 1,050.9 MiB |
-| **`26.1.2`** | JDK 25 | **1.43 s** | **35.69 s (1,850.5 ch/s)** | **9.00 s (1,849.3 ch/s)** | 1,049.7 MiB |
-| **`1.21.11`** | JDK 21 | **1.52 s** | **36.57 s (1,806.0 ch/s)** | **9.28 s (1,793.8 ch/s)** | 1,052.6 MiB |
+On Java 25, PillowMC records a startup cache during the first launch, so every later launch is faster. "First launch" is a brand-new install; the other columns are after one restart. `1.21.11` has no startup cache, so all its figures are from a first launch.
 
-*(Minecraft `26.3+` uses Mojang’s 32-bit `float` `DensityVolume` pipeline while `26.2`/`26.1.2`/`1.21.11` use Mojang’s 64-bit `double` `NoiseChunk` pipeline. Stock Spigot `26.4.1` measured **250.7 ch/s** on the same host and seed — PillowMC runs **17.0× faster** on `26.4.1`, **17.3× faster** on `26.4`, **14.2× faster** on `26.3`, and **~7.2× faster** on `26.2`/`26.1.2`/`1.21.11` with bit-exact parity.)*
+| Minecraft | Java | Boot (`Done`) | `r=2048` (66,049 chunks) | `r=2048`, first launch | `r=1024` (16,641 chunks) | World Disk (99,331 ch) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| **`26.4.1`** *(default)* | JDK 25 | **0.48 s** | **12.15 s (5,436.1 ch/s)** | 14.09 s (4,687.7 ch/s) | **2.82 s (5,909.4 ch/s)** | 1,101.5 MiB |
+| **`26.4`** | JDK 25 | **0.47 s** | **12.16 s (5,429.9 ch/s)** | 14.16 s (4,664.8 ch/s) | **2.79 s (5,968.8 ch/s)** | 1,101.9 MiB |
+| **`26.3`** | JDK 25 | **0.43 s** | **15.56 s (4,244.5 ch/s)** | 17.06 s (3,872.7 ch/s) | **3.41 s (4,884.4 ch/s)** | 1,006.1 MiB |
+| **`26.2`** | JDK 25 | **0.80 s** | **34.94 s (1,890.4 ch/s)** | 36.97 s (1,786.6 ch/s) | **7.99 s (2,083.0 ch/s)** | 1,013.7 MiB |
+| **`26.1.2`** | JDK 25 | **0.76 s** | **33.93 s (1,946.7 ch/s)** | 35.36 s (1,868.2 ch/s) | **7.77 s (2,142.3 ch/s)** | 1,008.9 MiB |
+| **`1.21.11`** | JDK 21 | **1.51 s** | — | **36.74 s (1,797.7 ch/s)** | **8.22 s (2,025.7 ch/s)** | 1,014.2 MiB |
+
+*(Minecraft `26.3+` uses Mojang’s 32-bit `float` `DensityVolume` pipeline while `26.2`/`26.1.2`/`1.21.11` use Mojang’s 64-bit `double` `NoiseChunk` pipeline. Stock Spigot `26.4.1` measured **250.7 ch/s** on the same host and seed in an earlier test. Against that, PillowMC runs **21.7× faster** on `26.4.1`. No run logged an error except Minecraft’s own occasional world generation warnings on `26.2`, `26.1.2` and `1.21.11`.)*
 
 ### Minecraft 26.4.1 vs Stock Spigot 26.4.1 (Ryzen 9 9900X)
 
@@ -126,7 +128,7 @@ Measured head-to-head on AMD Ryzen 9 9900X (12C/24T, Ubuntu 24.04, Temurin JDK 2
 
 | Workload (Minecraft 26.4.1 · Ryzen 9 9900X) | PillowMC 26.4.1 | Stock Spigot 26.4.1 | Improvement |
 | --- | ---: | ---: | ---: |
-| World generation (`r=2048` vs 4,096-chunk tiled) | **4,255.8 ch/s** | 250.7 ch/s | **17.0× faster** |
+| World generation (`r=2048` after a restart, rc3, vs 4,096-chunk tiled) | **5,436.1 ch/s** | 250.7 ch/s | **21.7× faster** |
 | Warm saved-world boot (Auto-AOT · `-Xmx2G`) | **1.50 s** (`Done 0.08 s`) | 3.69 s (`Done 0.26 s`) | **2.47× faster warm boot** |
 | Settled idle memory (`-Xmx2G`) | **366.3 MiB RSS** | 853.7 MiB RSS | **−57.1% idle RAM** |
 | Low-heap warm boot (`-Xmx512M`) | **1.46 s** (`Done 0.07 s`) | 3.78 s (`Done 0.36 s`) | **2.59× faster low-heap boot** |

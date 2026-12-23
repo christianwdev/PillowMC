@@ -76,16 +76,17 @@ test('Baked-in published snapshot resolves latest tags and verified JAR download
   }
   const v263 = downloads.publishedBuilds(catalog.published, catalog.repo, catalog.versions.find(v => v.minecraft === '26.3'));
   assert.ok(v263.length >= 6, 'Expected full 26.3 release history');
-  assert.equal(v263[0].tag, 'v26.3-rc2');
-  assert.equal(v263[1].tag, 'v26.3.1');
-  assert.equal(v263[2].tag, 'v26.3.0');
-  assert.equal(v263[3].tag, 'v26.3-rc1');
-  assert.equal(v263[4].tag, 'v26.3-b5');
-  assert.equal(v263[5].tag, 'v26.3-b4');
-  assert.equal(v263[6].tag, 'v26.3-b2');
-  assert.equal(downloads.releaseChannel(v263[1]), 'Stable');
-  assert.equal(downloads.releaseChannel(v263[3]), 'RC');
-  assert.equal(downloads.releaseChannel(v263[4]), 'Beta');
+  assert.equal(v263[0].tag, 'v26.3-rc3');
+  assert.equal(v263[1].tag, 'v26.3-rc2');
+  assert.equal(v263[2].tag, 'v26.3.1');
+  assert.equal(v263[3].tag, 'v26.3.0');
+  assert.equal(v263[4].tag, 'v26.3-rc1');
+  assert.equal(v263[5].tag, 'v26.3-b5');
+  assert.equal(v263[6].tag, 'v26.3-b4');
+  assert.equal(v263[7].tag, 'v26.3-b2');
+  assert.equal(downloads.releaseChannel(v263[2]), 'Stable');
+  assert.equal(downloads.releaseChannel(v263[4]), 'RC');
+  assert.equal(downloads.releaseChannel(v263[5]), 'Beta');
 });
 
 test('Launch builder matches all 100 combinations and uses the downloaded filename', () => {
@@ -907,7 +908,7 @@ test('Benchmark console uses the matching generation and startup run for each re
     assert.deepEqual([...plot.matchAll(/title="([\d,.]+) chunks per second".*?>([\d.]+)<\/button>/g)]
       .map(([,rate,version]) => [version,rate]), versions.map(({minecraft,cps}) =>
         [minecraft,cps.toLocaleString('en-US',{minimumFractionDigits:1})]));
-    assert.match(html, /4,255\.8.*66,049 chunks.*15\.52.*1\.062/);
+    assert.match(html, /5,436\.1.*66,049 chunks.*12\.15.*0\.476/);
   }
 });
 

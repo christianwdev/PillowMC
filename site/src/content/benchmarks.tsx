@@ -110,9 +110,12 @@ export default {
           <p>
             The console’s Worldgen &amp; Boot view and the desktop estimator use the{' '}
             <a href="https://github.com/christianwdev/PillowMC/blob/main/benchmarks/results/all5_ryzen_9900x.json">
-              five-version Ryzen tests
-            </a>. Each run generated 66,049 chunks after a warmup. The console shows the generation rate,
-            time to generate that area, and startup time from the same run.
+              six-version Ryzen tests
+            </a> of the published rc3 builds. Each run generated 66,049 chunks after a warmup, on a Ryzen 9
+            9900X in its 65 W eco mode. The console shows the median of three passes for the generation rate,
+            time to generate that area, and startup time. Figures are from after the first restart, when the
+            startup cache is in use. A first launch is slower (4,687.7 chunks/s on 26.4.1). 1.21.11 has no
+            startup cache, so it shows a first launch.
           </p>
           <p>
             The server comparison charts use separate Minecraft 26.3 tests. World generation counts saved chunks divided by
@@ -203,14 +206,14 @@ export default {
                     <strong>Large-area pregen (r = 2,048 · 66,049 chunks)</strong>
                   </td>
                   <td data-label="PillowMC 26.4.1">
-                    <strong>15.51 s (4,258.4 ch/s)</strong> · 721.2 MiB disk
+                    <strong>12.15 s (5,436.1 ch/s)</strong>
                   </td>
                   <td data-label="PillowMC 26.3">
-                    <strong>19.02 s (3,473.0 ch/s)</strong> · 646.6 MiB disk
+                    <strong>15.56 s (4,244.5 ch/s)</strong>
                   </td>
                   <td data-label="Stock Spigot">262 ch/s</td>
                   <td data-label="Improvement">
-                    <strong>16.3× faster (26.4.1) · 13.3× faster (26.3)</strong>
+                    <strong>20.7× faster (26.4.1) · 16.2× faster (26.3)</strong>
                   </td>
                 </tr>
                 <tr>
@@ -218,27 +221,29 @@ export default {
                     <strong>Medium-area pregen (r = 1,024 · 16,641 chunks)</strong>
                   </td>
                   <td data-label="PillowMC 26.4.1">
-                    <strong>3.62 s (4,600.6 ch/s)</strong>
+                    <strong>2.82 s (5,909.4 ch/s)</strong>
                   </td>
                   <td data-label="PillowMC 26.3">
-                    <strong>4.36 s (3,814.4 ch/s)</strong>
+                    <strong>3.41 s (4,884.4 ch/s)</strong>
                   </td>
                   <td data-label="Stock Spigot">262 ch/s</td>
                   <td data-label="Improvement">
-                    <strong>17.6× faster (26.4.1) · 14.6× faster (26.3)</strong>
+                    <strong>22.6× faster (26.4.1) · 18.6× faster (26.3)</strong>
                   </td>
                 </tr>
                 <tr>
                   <td data-label="Workload (Ryzen 9 9900X)">
-                    <strong>Out-of-the-box cold-JIT pregen (r = 2,048)</strong>
+                    <strong>First launch of a new install (r = 2,048)</strong>
                   </td>
                   <td data-label="PillowMC 26.4.1">
-                    <strong>16.25 s (4,065.9 ch/s)</strong>
+                    <strong>14.09 s (4,687.7 ch/s)</strong>
                   </td>
-                  <td data-label="PillowMC 26.3">—</td>
+                  <td data-label="PillowMC 26.3">
+                    <strong>17.06 s (3,872.7 ch/s)</strong>
+                  </td>
                   <td data-label="Stock Spigot">262 ch/s</td>
                   <td data-label="Improvement">
-                    <strong>15.5× faster with zero warmup</strong>
+                    <strong>17.9× faster (26.4.1) · 14.8× faster (26.3)</strong>
                   </td>
                 </tr>
                 <tr>
