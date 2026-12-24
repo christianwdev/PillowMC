@@ -107,7 +107,7 @@ Explore interactive charts and standalone posters on the [PillowMC homepage](htt
 
 ### All 6 Active Versions — World Generation Shootout (Ryzen 9 9900X)
 
-Published rc3 builds on an AMD Ryzen 9 9900X (12C/24T, 65 W eco mode, Ubuntu 24.04, `-Xms6G -Xmx6G`, seed `114862964781274189`, `sync-chunk-writes=false`, zero user tuning flags; raw report in [all5_ryzen_9900x.json](benchmarks/results/all5_ryzen_9900x.json)). Each launch generates **99,331 chunks** in a fresh world: an `r=1024` warm-up, then the 66,049-chunk and 16,641-chunk runs below. Every figure is the median of three passes.
+Current Stable builds (tested as rc3, the same jars) on an AMD Ryzen 9 9900X (12C/24T, 65 W eco mode, Ubuntu 24.04, `-Xms6G -Xmx6G`, seed `114862964781274189`, `sync-chunk-writes=false`, zero user tuning flags; raw report in [all5_ryzen_9900x.json](benchmarks/results/all5_ryzen_9900x.json)). Each launch generates **99,331 chunks** in a fresh world: an `r=1024` warm-up, then the 66,049-chunk and 16,641-chunk runs below. Every figure is the median of three passes.
 
 On Java 25, PillowMC records a startup cache during the first launch, so every later launch is faster. "First launch" is a brand-new install; the other columns are after one restart. `1.21.11` has no startup cache, so all its figures are from a first launch.
 
@@ -128,7 +128,7 @@ Measured head-to-head on AMD Ryzen 9 9900X (12C/24T, Ubuntu 24.04, Temurin JDK 2
 
 | Workload (Minecraft 26.4.1 · Ryzen 9 9900X) | PillowMC 26.4.1 | Stock Spigot 26.4.1 | Improvement |
 | --- | ---: | ---: | ---: |
-| World generation (`r=2048` after a restart, rc3, vs 4,096-chunk tiled) | **5,436.1 ch/s** | 250.7 ch/s | **21.7× faster** |
+| World generation (`r=2048` after a restart, current Stable, vs 4,096-chunk tiled) | **5,436.1 ch/s** | 250.7 ch/s | **21.7× faster** |
 | Warm saved-world boot (Auto-AOT · `-Xmx2G`) | **1.50 s** (`Done 0.08 s`) | 3.69 s (`Done 0.26 s`) | **2.47× faster warm boot** |
 | Settled idle memory (`-Xmx2G`) | **366.3 MiB RSS** | 853.7 MiB RSS | **−57.1% idle RAM** |
 | Low-heap warm boot (`-Xmx512M`) | **1.46 s** (`Done 0.07 s`) | 3.78 s (`Done 0.36 s`) | **2.59× faster low-heap boot** |
